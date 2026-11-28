@@ -73,6 +73,7 @@ pub mod reaper;
 pub mod redact;
 pub mod saved_states;
 pub mod server;
+pub mod session_settings;
 pub mod sessions;
 pub mod snapshot;
 pub mod state;

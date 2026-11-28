@@ -1,0 +1,19 @@
+---
+default: major
+---
+
+# One configure_session tool for a session's settings
+
+Breaking: six tools are now one, `configure_session`, so there are 37 tools
+instead of 42. Called with only `sessionId` it returns every setting; with any
+other field it applies just those and returns the settings that result. Every
+field is checked first, so a bad value changes nothing and the error names it.
+
+| Old | New |
+|---|---|
+| `set_stealth({ sessionId, enabled })` | `configure_session({ sessionId, stealth })` |
+| `get_stealth({ sessionId })` | `configure_session({ sessionId })`, read `stealth` |
+| `set_emulation({ sessionId, cpuThrottlingRate?, network? })` | `configure_session({ sessionId, cpuThrottlingRate?, network? })` |
+| `get_emulation({ sessionId })` | `configure_session({ sessionId })` |
+| `add_init_script({ sessionId, source })` → `{ id }` | `configure_session({ sessionId, addInitScripts: [{ source }] })` → `{ addedInitScripts: [id] }` |
+| `remove_init_script({ sessionId, id })` | `configure_session({ sessionId, removeInitScripts: [id] })` |

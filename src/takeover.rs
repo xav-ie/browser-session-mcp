@@ -119,7 +119,7 @@ fn released_path(token: &str) -> PathBuf {
 /// ticket sessionId). When present, the listener disables the CDP `Runtime`
 /// domain on that session's tabs — which stops console-log capture AND removes
 /// the console-serialization side-channel that bot-detectors use to spot CDP.
-/// The agent toggles it with the `set_stealth` tool; the listener polls it.
+/// The agent toggles it with the `configure_session` tool; the listener polls it.
 /// Path uses the default takeover dir so the listener (separate process)
 /// finds it without extra config.
 pub fn stealth_dir() -> PathBuf {

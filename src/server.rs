@@ -35,12 +35,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::chrome_ctx::ChromeContext;
-use crate::emulation::{self, Emulation, InitScript, NetworkConditions};
+use crate::emulation::{InitScript, NetworkConditions};
 use crate::humanize::Rect;
+use crate::emulation::{InitScript, NetworkConditions};
 use crate::jev;
 use crate::logs::{self, LogKind, ReadOpts, SessionLogEntry};
 use crate::profiler;
 use crate::saved_states::{SavedStateStore, StateSummary};
+use crate::session_settings::SettingsPatch;
 use crate::sessions::{SessionInfo, Viewport};
 use crate::snapshot;
 use crate::state::SessionRecord;
@@ -97,7 +99,7 @@ impl ServerHandler for BrowserSessionServer {
         // its hands off the session: nothing it does lands on the page under
         // them, and nothing reads what they type.
         if let Some(id) = args.get("sessionId").and_then(Value::as_str) {
-            if !UNLOCKED_TOOLS.contains(&name) {
+            if !reads_only(name, &args) {
                 if let Some(token) = takeover::controlling_token(id).await {
                     return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                         "A person has control of this session through a takeover link, so calls on it \
@@ -111,9 +113,7 @@ impl ServerHandler for BrowserSessionServer {
         // One call drives a session at a time, across processes: two agents
         // (or two calls of one) on the same page fight over it.
         let _lock = match args.get("sessionId").and_then(Value::as_str) {
-            Some(id) if !UNLOCKED_TOOLS.contains(&name) => match SessionLock::acquire(id, name)
-                .await
-            {
+            Some(id) if !reads_only(name, &args) => match SessionLock::acquire(id, name).await {
                 Ok(lock) => Some(lock),
                 Err(err) => {
                     return Ok(
@@ -162,10 +162,16 @@ const UNLOCKED_TOOLS: &[&str] = &[
     "list_visits",
     "list_console_messages",
     "list_network_requests",
-    "get_stealth",
-    "get_emulation",
     "list_browser_sessions",
 ];
+
+/// Whether a call only reads, so it skips the session's lock and runs while
+/// a person has control: an [`UNLOCKED_TOOLS`] call, or a
+/// `configure_session` with nothing to change.
+fn reads_only(name: &str, args: &JsonObject) -> bool {
+    UNLOCKED_TOOLS.contains(&name)
+        || (name == "configure_session" && args.keys().all(|k| k == "sessionId"))
+}
 
 /// How long a call waits for another call on its session to finish.
 const LOCK_WAIT_MS: u64 = 15_000;
@@ -2194,126 +2200,71 @@ impl BrowserSessionServer {
         Ok(ok_text_struct(body, NetworkOut { requests }))
     }
 
-    // --- stealth ---
+    // --- session settings ---
 
-    async fn set_stealth(&self, args: JsonObject) -> Result<Structured<StealthOut>> {
+    /// `configure_session`: with only `sessionId` it reads the session's
+    /// settings; otherwise it validates every given field, applies them and
+    /// returns the settings that result.
+    async fn configure_session(&self, args: JsonObject) -> Result<Structured<SessionSettingsOut>> {
         let sessions = self.ctx.sessions().await?;
         let session_id = required_str(&args, "sessionId")?.to_string();
-        // Validate the session exists (resolves from Chrome).
-        let _ = sessions.context_id_for(&session_id).await?;
-        let enabled = optional_bool(&args, "enabled")
-            .ok_or_else(|| anyhow!("`enabled` (boolean) is required"))?;
-        takeover::set_stealth(&session_id, enabled).await?;
-        let msg = if enabled {
-            "Stealth ON: listener Runtime disabled — no CDP Runtime.enable tell (passes CDP-based bot detection), but console capture is off and `evaluate` runs in an isolated world (can't read page globals like window.dataLayer). Load/navigate pages in this mode to pass bot gates."
-        } else {
-            "Stealth OFF: listener Runtime enabled — console capture on and `evaluate` runs in the main world (reads window.dataLayer etc.), but the CDP Runtime.enable tell is present (may be bot-flagged on a fresh page load)."
-        };
-        Ok(ok_text_struct(
-            msg.to_string(),
-            StealthOut { stealth: enabled },
-        ))
-    }
+        let patch = SettingsPatch::parse(&args)?;
+        // Validates the session exists (resolves from Chrome).
+        let mut rec = sessions.record(&session_id).await?;
+        patch.check_removals(&rec.init_scripts)?;
+        let mut notes = Vec::new();
+        let mut added = Vec::new();
+        let emulation_fields = patch.emulation_fields();
+        let flag_fields: Vec<&str> = patch.stealth.map(|_| "stealth").into_iter().collect();
 
-    async fn get_stealth(&self, args: JsonObject) -> Result<Structured<StealthOut>> {
-        let sessions = self.ctx.sessions().await?;
-        let session_id = required_str(&args, "sessionId")?.to_string();
-        // Validate the session exists, as set_stealth does.
-        let _ = sessions.context_id_for(&session_id).await?;
-        let enabled = takeover::is_stealth(&session_id).await;
-        Ok(ok_text_struct(
-            format!("stealth = {enabled}"),
-            StealthOut { stealth: enabled },
-        ))
-    }
-
-    // --- emulation ---
-
-    async fn set_emulation(&self, args: JsonObject) -> Result<Structured<EmulationOut>> {
-        let sessions = self.ctx.sessions().await?;
-        let session_id = required_str(&args, "sessionId")?.to_string();
-        let rate = match args.get("cpuThrottlingRate") {
-            None => None,
-            Some(v) => Some(
-                v.as_f64()
-                    .filter(|r| r.is_finite() && (1.0..=100.0).contains(r))
-                    .ok_or_else(|| anyhow!("cpuThrottlingRate must be a number from 1 to 100"))?,
-            ),
-        };
-        let network = args
-            .get("network")
-            .map(emulation::parse_network)
-            .transpose()?;
-        if rate.is_none() && network.is_none() {
-            bail!("pass cpuThrottlingRate, network or both");
-        }
-        let rec = sessions
-            .update_emulation(&session_id, |em, _| {
-                let em = em.get_or_insert_with(Emulation::default);
-                if let Some(rate) = rate {
-                    em.cpu_throttling_rate = rate;
-                }
-                if let Some(network) = network {
-                    em.network = network;
-                }
-            })
-            .await?;
-        let out = EmulationOut::from(rec);
-        Ok(ok_text_struct(out.describe(), out))
-    }
-
-    async fn get_emulation(&self, args: JsonObject) -> Result<Structured<EmulationOut>> {
-        let sessions = self.ctx.sessions().await?;
-        let session_id = required_str(&args, "sessionId")?.to_string();
-        let out = EmulationOut::from(sessions.record(&session_id).await?);
-        Ok(ok_text_struct(out.describe(), out))
-    }
-
-    async fn add_init_script(&self, args: JsonObject) -> Result<Structured<InitScriptOut>> {
-        let sessions = self.ctx.sessions().await?;
-        let session_id = required_str(&args, "sessionId")?.to_string();
-        let source = required_str(&args, "source")?.to_string();
-        let mut buf = [0u8; 4];
-        getrandom::fill(&mut buf).map_err(|e| anyhow!("getrandom: {e}"))?;
-        let id: String = buf.iter().map(|b| format!("{b:02x}")).collect();
-        let rec = sessions
-            .update_emulation(&session_id, |_, scripts| {
-                scripts.push(InitScript {
-                    id: id.clone(),
-                    source,
+        // Emulation and init scripts change in one write to the session
+        // record, so they land together or not at all.
+        if patch.touches_emulation() {
+            for _ in &patch.add_init_scripts {
+                let mut buf = [0u8; 4];
+                getrandom::fill(&mut buf).map_err(|e| anyhow!("getrandom: {e}"))?;
+                added.push(buf.iter().map(|b| format!("{b:02x}")).collect::<String>());
+            }
+            rec = sessions
+                .update_emulation(&session_id, |em, scripts| {
+                    patch.apply_emulation(em, scripts, &added)
                 })
-            })
-            .await?;
-        Ok(ok_text_struct(
-            format!("Added init script {id}; it runs from each tab's next page load."),
-            InitScriptOut {
-                id,
-                session: EmulationOut::from(rec),
-            },
-        ))
-    }
-
-    async fn remove_init_script(&self, args: JsonObject) -> Result<Structured<EmulationOut>> {
-        let sessions = self.ctx.sessions().await?;
-        let session_id = required_str(&args, "sessionId")?.to_string();
-        let id = required_str(&args, "id")?.to_string();
-        if !sessions
-            .record(&session_id)
-            .await?
-            .init_scripts
-            .iter()
-            .any(|s| s.id == id)
-        {
-            bail!("no init script {id:?} in this session; get_emulation lists them");
+                .await
+                .map_err(|err| settings_stopped(&emulation_fields, err, &[], &flag_fields))?;
+            if !added.is_empty() {
+                notes.push(format!(
+                    "Added init script(s) {}; they run from each tab's next page load.",
+                    added.join(", ")
+                ));
+            }
+            if !patch.remove_init_scripts.is_empty() {
+                notes.push(format!(
+                    "Removed init script(s) {}.",
+                    patch.remove_init_scripts.join(", ")
+                ));
+            }
         }
-        let rec = sessions
-            .update_emulation(&session_id, |_, scripts| scripts.retain(|s| s.id != id))
-            .await?;
-        let out = EmulationOut::from(rec);
-        Ok(ok_text_struct(
-            format!("Removed init script {id}. {}", out.describe()),
-            out,
-        ))
+
+        // Flags the listener polls, one file each.
+        if let Some(enabled) = patch.stealth {
+            takeover::set_stealth(&session_id, enabled)
+                .await
+                .map_err(|err| settings_stopped(&["stealth"], err, &emulation_fields, &[]))?;
+            notes.push(stealth_note(enabled).to_string());
+        }
+        // humanize: apply `patch.humanize` here like stealth, and add it to
+        // `flag_fields` above.
+
+        let out = SessionSettingsOut {
+            stealth: takeover::is_stealth(&session_id).await,
+            emulation: EmulationOut::from(rec),
+            added_init_scripts: added,
+        };
+        let mut text = out.describe();
+        if !notes.is_empty() {
+            text = format!("{}\n{text}", notes.join("\n"));
+        }
+        Ok(ok_text_struct(text, out))
     }
 
     // --- saved browser states ---
@@ -2602,12 +2553,7 @@ tools! {
     "list_visits" => list_visits,
     "list_console_messages" => list_console_messages,
     "list_network_requests" => list_network_requests,
-    "set_stealth" => set_stealth,
-    "get_stealth" => get_stealth,
-    "set_emulation" => set_emulation,
-    "get_emulation" => get_emulation,
-    "add_init_script" => add_init_script,
-    "remove_init_script" => remove_init_script,
+    "configure_session" => configure_session,
     "request_human_takeover" => request_human_takeover,
     "await_human_takeover" => await_human_takeover,
     "request_guest_grant" => request_guest_grant,
@@ -2859,9 +2805,58 @@ struct NetworkOut {
     requests: Vec<logs::NetworkEntry>,
 }
 
+/// A session's settings, as `configure_session` returns them.
 #[derive(Serialize, JsonSchema)]
-struct StealthOut {
+#[serde(rename_all = "camelCase")]
+struct SessionSettingsOut {
+    /// Whether stealth is on: no CDP Runtime domain, so no console capture
+    /// and `evaluate` in an isolated world.
     stealth: bool,
+    // humanize: bool goes here.
+    #[serde(flatten)]
+    emulation: EmulationOut,
+    /// Ids of the init scripts this call added, in the order given.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    added_init_scripts: Vec<String>,
+}
+
+impl SessionSettingsOut {
+    fn describe(&self) -> String {
+        let stealth = if self.stealth { "on" } else { "off" };
+        format!("Stealth {stealth}, {}", self.emulation.describe())
+    }
+}
+
+/// What turning stealth on or off trades away.
+fn stealth_note(enabled: bool) -> &'static str {
+    if enabled {
+        "Stealth ON: listener Runtime disabled — no CDP Runtime.enable tell (passes CDP-based bot detection), but console capture is off and `evaluate` runs in an isolated world (can't read page globals like window.dataLayer). Load/navigate pages in this mode to pass bot gates."
+    } else {
+        "Stealth OFF: listener Runtime enabled — console capture on and `evaluate` runs in the main world (reads window.dataLayer etc.), but the CDP Runtime.enable tell is present (may be bot-flagged on a fresh page load)."
+    }
+}
+
+/// A `configure_session` that failed after validation: which step failed,
+/// what was applied before it and what wasn't applied.
+fn settings_stopped(
+    failed: &[&str],
+    err: anyhow::Error,
+    applied: &[&str],
+    skipped: &[&str],
+) -> anyhow::Error {
+    let list = |fields: &[&str]| {
+        if fields.is_empty() {
+            "nothing".to_string()
+        } else {
+            fields.join(", ")
+        }
+    };
+    anyhow!(
+        "{} failed: {err:#}. Applied before it: {}. Not applied: {}.",
+        failed.join(", "),
+        list(applied),
+        list(skipped)
+    )
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -2908,14 +2903,6 @@ impl EmulationOut {
         };
         format!("{cpu}, {net}, {} init script(s).", self.init_scripts.len())
     }
-}
-
-#[derive(Serialize, JsonSchema)]
-struct InitScriptOut {
-    /// Pass to remove_init_script.
-    id: String,
-    #[serde(flatten)]
-    session: EmulationOut,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -6393,6 +6380,19 @@ fn tool_defs() -> Vec<Tool> {
             },
         ],
     });
+    let add_scripts_t = json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": { "source": { "type": "string", "minLength": 1 } },
+            "required": ["source"],
+            "additionalProperties": false,
+        },
+    });
+    let str_array_t = obj(&[
+        ("type", Value::String("array".into())),
+        ("items", str_t.clone()),
+    ]);
     let session_id = (
         "sessionId",
         &str_t,
@@ -6593,7 +6593,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "measure_page",
-            "Measure how fast a page loads, like a small Lighthouse performance run, in the session as it is: its login, device and throttling (set_emulation). Reloads the active tab (or loads `url`), waits for its requests to go quiet, and returns server response time, first and largest contentful paint (and the element it was), cumulative layout shift, total blocking time from long tasks, DOMContentLoaded and load times, requests and bytes by type and host, and the largest resources, each metric rated good, needs improvement or poor by the Core Web Vitals and Lighthouse thresholds. Use start_profiling instead to find which JavaScript is slow. Reloading loses unsaved page state.",
+            "Measure how fast a page loads, like a small Lighthouse performance run, in the session as it is: its login, device and throttling (configure_session). Reloads the active tab (or loads `url`), waits for its requests to go quiet, and returns server response time, first and largest contentful paint (and the element it was), cumulative layout shift, total blocking time from long tasks, DOMContentLoaded and load times, requests and bytes by type and host, and the largest resources, each metric rated good, needs improvement or poor by the Core Web Vitals and Lighthouse thresholds. Use start_profiling instead to find which JavaScript is slow. Reloading loses unsaved page state.",
             object_schema(
                 &[
                     session_id,
@@ -7033,7 +7033,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "evaluate",
-            "Run JavaScript in a tab and return its value as JSON in { result }. A bare expression returns its value; for several statements use `return ...`; promises are awaited. Values that aren't JSON come back reduced: undefined as null and DOM nodes as {}. It runs in the page's main world (can read page globals like window.dataLayer); on stealth sessions (see set_stealth) it runs in an isolated world instead, which sees the DOM but not page-defined globals. `tabIndex` runs it in another tab without switching to it, and `frame` in an embedded frame. The code can change the page like any script, so prefer take_snapshot or wait_for when they suffice, and click or type for interaction. Fails with the JS exception's message if the code throws.",
+            "Run JavaScript in a tab and return its value as JSON in { result }. A bare expression returns its value; for several statements use `return ...`; promises are awaited. Values that aren't JSON come back reduced: undefined as null and DOM nodes as {}. It runs in the page's main world (can read page globals like window.dataLayer); on stealth sessions (see configure_session) it runs in an isolated world instead, which sees the DOM but not page-defined globals. `tabIndex` runs it in another tab without switching to it, and `frame` in an embedded frame. The code can change the page like any script, so prefer take_snapshot or wait_for when they suffice, and click or type for interaction. Fails with the JS exception's message if the code throws.",
             object_schema(
                 &[
                     session_id,
@@ -7176,37 +7176,17 @@ fn tool_defs() -> Vec<Tool> {
             read_only(),
         ),
         tool(
-            "set_stealth",
-            "Toggle stealth for a session. `enabled: true` disables the CDP Runtime domain (removes the Runtime.enable automation tell that anti-bot systems like Cloudflare detect) — load/navigate pages in this mode to pass CDP-based bot gates; the cost is no console capture and `evaluate` runs in an isolated world (can't read page globals like window.dataLayer). `enabled: false` re-enables Runtime: console capture + main-world `evaluate` (reads page globals) return, but the CDP tell is present. Typical flow: set_stealth(true) → navigate → set_stealth(false) → evaluate. Leave it off for sites without bot detection.",
+            "configure_session",
+            "Read or change a session's settings: stealth, CPU and network throttling, and init scripts. With only sessionId it changes nothing and returns every setting (a new session has stealth off, no throttling and no init scripts). With any other field it applies just those fields, keeps the rest, and returns the settings that result. Every field is checked before anything changes, so a bad value changes nothing and the error names the field. Settings apply to every tab of the session, open now or opened later (popups included), until changed or the session closes.\n\nStealth: `stealth: true` disables the CDP Runtime domain (removes the Runtime.enable automation tell that anti-bot systems like Cloudflare detect); load and navigate pages in this mode to pass CDP-based bot gates. The cost is no console capture, and `evaluate` runs in an isolated world (can't read page globals like window.dataLayer). `stealth: false` brings both back, with the CDP tell. Typical flow: stealth true, navigate, stealth false, evaluate. Leave it off for sites without bot detection, and read it before evaluate or list_console_messages, whose behavior it changes.\n\nThrottling measures a page as a slow phone or connection sees it (load time, hydration, layout shift, flaky taps); it is in place when this returns, so navigate right after. Typical mid-range phone: cpuThrottlingRate 4 with network \"slow4g\" and useMobileUA on open_browser_session. cpuThrottlingRate 1 and network \"off\" stop throttling.\n\nInit scripts run JavaScript at the start of every page load, before any of the page's own scripts, in the page's main world (the page sees what they define). Use them to record timings or DOM changes from the very first moment of a load (a MutationObserver, PerformanceObserver or console hook writing to a window global you read later with evaluate), or to stub an API before the page uses it. They take effect from each tab's next navigation, not the page already loaded. `addInitScripts` returns their ids in `addedInitScripts`; `removeInitScripts` takes ids from `initScripts`, and fails on an id the session doesn't have. Throttling and init scripts need the listener role, and fail if no tab confirms within 5s.",
             object_schema(
                 &[
                     session_id,
                     (
-                        "enabled",
+                        "stealth",
                         &bool_t,
                         "true turns stealth on, false turns it off.",
                     ),
-                ],
-                &["sessionId", "enabled"],
-            ),
-            ToolAnnotations::new()
-                .read_only(false)
-                .destructive(false)
-                .idempotent(true)
-                .open_world(false),
-        ),
-        tool(
-            "get_stealth",
-            "Return whether stealth is on for a session; it changes nothing. Check it before evaluate or list_console_messages, whose behavior it changes; use set_stealth to change it. A new session starts with stealth off.",
-            object_schema(&[session_id], &["sessionId"]),
-            read_only(),
-        ),
-        tool(
-            "set_emulation",
-            "Throttle the session's CPU and/or network to measure a page as a slow phone or connection sees it (load time, hydration, layout shift, flaky taps). Applies to every tab of the session, open now or opened later (popups included), and lasts until changed or the session closes; it is in place when this returns, so navigate right after. Omitted fields keep their current value. Typical mid-range phone: cpuThrottlingRate 4 with network \"slow4g\" and useMobileUA on open_browser_session. Pass cpuThrottlingRate 1 and network \"off\" to stop throttling. Needs the listener role; fails if no tab confirms within 5s.",
-            object_schema(
-                &[
-                    session_id,
+                    // "humanize" goes here.
                     (
                         "cpuThrottlingRate",
                         &num_t,
@@ -7217,52 +7197,20 @@ fn tool_defs() -> Vec<Tool> {
                         &network_t,
                         "A preset (\"slow3g\", \"slow4g\", \"fast4g\" as in Chrome DevTools, \"offline\", or \"off\" for none) or custom {latencyMs, downloadKbps, uploadKbps}.",
                     ),
+                    (
+                        "addInitScripts",
+                        &add_scripts_t,
+                        "Init scripts to add, each { source }: the JavaScript to run, as a script body (not a function).",
+                    ),
+                    (
+                        "removeInitScripts",
+                        &str_array_t,
+                        "Ids of init scripts to remove, from `initScripts`. Pages already loaded keep what they did.",
+                    ),
                 ],
                 &["sessionId"],
             ),
-            ToolAnnotations::new()
-                .read_only(false)
-                .destructive(false)
-                .idempotent(true)
-                .open_world(false),
-        ),
-        tool(
-            "get_emulation",
-            "Return the session's throttling and init scripts; it changes nothing. A new session has none.",
-            object_schema(&[session_id], &["sessionId"]),
-            read_only(),
-        ),
-        tool(
-            "add_init_script",
-            "Run JavaScript at the start of every page load in every tab of the session, before any of the page's own scripts, until removed or the session closes. Use it to record timings or DOM changes from the very first moment of a load (a MutationObserver, PerformanceObserver or console hook writing to a window global you read later with evaluate), or to stub an API before the page uses it. Takes effect from each tab's next navigation, not the page already loaded. It runs in the page's main world, so the page can see what it defines. Returns an id for remove_init_script. Needs the listener role.",
-            object_schema(
-                &[
-                    session_id,
-                    (
-                        "source",
-                        &str_t,
-                        "The JavaScript to run, as a script body (not a function).",
-                    ),
-                ],
-                &["sessionId", "source"],
-            ),
             writes(false, false),
-        ),
-        tool(
-            "remove_init_script",
-            "Stop running an init script added by add_init_script; pages already loaded keep what it did. Fails on an id the session doesn't have; get_emulation lists them.",
-            object_schema(
-                &[
-                    session_id,
-                    ("id", &str_t, "The id add_init_script returned."),
-                ],
-                &["sessionId", "id"],
-            ),
-            ToolAnnotations::new()
-                .read_only(false)
-                .destructive(false)
-                .idempotent(false)
-                .open_world(false),
         ),
         tool(
             "request_human_takeover",
