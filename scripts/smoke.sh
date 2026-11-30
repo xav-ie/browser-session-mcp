@@ -783,9 +783,14 @@ check "touch: close the mobile session" "$(call close_browser_session "$(printf 
 # The remaining tools with an outputSchema, so check_output sees each result.
 ARGS=$(printf '{"sessionId":"%s"}' "$SID")
 check "switch_tab activates tab 0" "$(call switch_tab "$(printf '{"sessionId":"%s","tabIndex":0}' "$SID")")" 'Switched to tab #0'
-check "set_stealth on" "$(call set_stealth "$(printf '{"sessionId":"%s","enabled":true}' "$SID")")" '"stealth":true'
-check "get_stealth reads it back" "$(call get_stealth "$ARGS")" '"stealth":true'
-check "set_stealth off" "$(call set_stealth "$(printf '{"sessionId":"%s","enabled":false}' "$SID")")" '"stealth":false'
+check "configure_session reads the defaults" "$(call configure_session "$ARGS")" '"cpuThrottlingRate":1.0,"humanize":true,"initScripts":[],"network":null,"stealth":false'
+check "configure_session turns stealth on" "$(call configure_session "$(printf '{"sessionId":"%s","stealth":true}' "$SID")")" '"stealth":true'
+check "configure_session reads it back" "$(call configure_session "$ARGS")" '"stealth":true'
+check "configure_session names a bad field" "$(call configure_session "$(printf '{"sessionId":"%s","stealth":false,"cpuThrottlingRate":0}' "$SID")")" 'cpuThrottlingRate must be'
+check "a bad field changes nothing" "$(call configure_session "$ARGS")" '"stealth":true'
+check "configure_session turns stealth off" "$(call configure_session "$(printf '{"sessionId":"%s","stealth":false}' "$SID")")" '"stealth":false'
+check "configure_session turns humanize off" "$(call configure_session "$(printf '{"sessionId":"%s","humanize":false}' "$SID")")" '"humanize":false'
+check "configure_session turns humanize back on" "$(call configure_session "$(printf '{"sessionId":"%s","humanize":true}' "$SID")")" '"humanize":true'
 check "list_visits returns visits" "$(call list_visits "$ARGS")" '"visits"'
 check "list_console_messages returns messages" "$(call list_console_messages "$ARGS")" '"messages"'
 check "list_network_requests returns requests" "$(call list_network_requests "$ARGS")" '"requests"'

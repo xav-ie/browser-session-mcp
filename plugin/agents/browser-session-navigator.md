@@ -79,23 +79,26 @@ mostly browser-native points at DOM/layout churn rather than one slow script. A 
 handled: after `terminateAfterMs` (default 5000) the stuck script is terminated
 so the profile still comes back.
 
-**Stealth** — `set_stealth({ sessionId, enabled })`, `get_stealth({ sessionId })`.
-Leave stealth as-is unless a site is tripping bot gates.
+**Session settings** — `configure_session({ sessionId })` reads stealth,
+humanize, throttling and init scripts; pass any of `stealth`, `humanize`, `cpuThrottlingRate`,
+`network`, `addInitScripts` or `removeInitScripts` to change just those, and it
+returns the settings that result. Leave stealth as-is unless a site is tripping
+bot gates.
 Input is humanized by default (a curved cursor path, a typing rhythm, wheel
 scrolling), so a click takes about half a second; open the session with
-`humanize: false` only when speed matters and the site has no bot detection.
+`humanize: false` (or set it with `configure_session`) only when speed matters and the site has no bot detection.
 
-**Slow devices** (needs the `listener` daemon) —
-`set_emulation({ sessionId, cpuThrottlingRate?, network? })` throttles every
-tab of the session, including ones opened later, until changed. For a typical
-mid-range phone open the session with `useMobileUA: true`, then use
-`cpuThrottlingRate: 4, network: "slow4g"`; `cpuThrottlingRate: 1, network: "off"`
-stops it. `add_init_script({ sessionId, source })` runs your JS before the
-page's own scripts on every later navigation; use it to record timings from the
-very first moment of a load (a MutationObserver or PerformanceObserver writing
-to a `window` global), then read the global with `evaluate`.
-`remove_init_script({ sessionId, id })` and `get_emulation({ sessionId })`
-manage them. Turn throttling off and remove scripts when you're done measuring.
+**Slow devices** (needs the `listener` daemon) — `configure_session` with
+`cpuThrottlingRate` and `network` throttles every tab of the session, including
+ones opened later, until changed. For a typical mid-range phone open the
+session with `useMobileUA: true`, then use `cpuThrottlingRate: 4, network:
+"slow4g"`; `cpuThrottlingRate: 1, network: "off"` stops it.
+`addInitScripts: [{ source }]` runs your JS before the page's own scripts on
+every later navigation and returns its ids in `addedInitScripts`; use it to
+record timings from the very first moment of a load (a MutationObserver or
+PerformanceObserver writing to a `window` global), then read the global with
+`evaluate`. `removeInitScripts: [id]` removes them. Turn throttling off and
+remove scripts when you're done measuring.
 
 **Human takeover** (needs the `takeover` daemon) — see below.
 

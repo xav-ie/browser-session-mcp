@@ -114,8 +114,8 @@ removes the common headless/automation tells:
 ### Humanized input
 
 Bot detection also watches how input moves, so by default it moves like a
-person's (`humanize: false` on `open_browser_session` turns it off for the
-session's life, for speed on sites that don't care):
+person's (`humanize: false` on `open_browser_session` or `configure_session` turns
+it off, for speed on sites that don't care):
 
 - **The mouse travels.** A click moves the cursor from where it last was (or
   from the edge of the screen nearest the target) along a curved path timed
@@ -143,19 +143,20 @@ A click takes about half a second more than with humanize off, and typing
 
 ### The stealth toggle
 
-`set_stealth(enabled: true/false)` trades capture for invisibility per session:
+`configure_session({ sessionId, stealth: true/false })` trades capture for
+invisibility per session:
 
 | | console capture | `evaluate` runs in | CDP `Runtime.enable` tell |
 |---|---|---|---|
 | stealth **off** (default) | ✅ on | main world (reads `window.dataLayer`, `__NEXT_DATA__`, …) | present |
 | stealth **on** | ❌ off | isolated world (DOM/navigator only) | absent |
 
-Typical flow for a bot-gated page: `set_stealth(true)` → `navigate` past the
-gate → `set_stealth(false)` → `evaluate` to read page globals.
+Typical flow for a bot-gated page: `stealth: true` → `navigate` past the
+gate → `stealth: false` → `evaluate` to read page globals.
 
 ## Throttling and init scripts
 
-`set_emulation` and `add_init_script` save to the session's record, and the
+`configure_session`'s throttling and init scripts save to the session's record, and the
 listener's attach guard applies them, because Chrome drops these overrides
 when the CDP session that set them detaches and the guard is the one holding
 a session to every tab for its lifetime. It applies them while a new tab is
@@ -165,8 +166,8 @@ After every open tab has acknowledged a change it writes the record's
 revision to `emulation-applied/<sessionId>`, and the tool returns once that
 revision is reached, so a `navigate` right after it is already throttled.
 CPU throttling and network conditions take effect at once; an init script
-runs from the tab's next document. Without the listener both tools save the
-change and then fail after 5 seconds, since nothing would apply it.
+runs from the tab's next document. Without the listener `configure_session`
+saves the change and then fails after 5 seconds, since nothing would apply it.
 
 ## Storage layout
 

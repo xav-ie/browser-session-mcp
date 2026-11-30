@@ -40,7 +40,7 @@ credentials.
 - **Drive someone's own Chrome.** A guest grant lets an agent work in a
   person's own browser through an extension they load, which keeps their
   logins on their machine and limits what the agent can do and where.
-- **[44 tools](#all-44-tools)** for tabs, navigation, clicks and typing,
+- **[39 tools](#all-39-tools)** for tabs, navigation, clicks and typing,
   screenshots, accessibility snapshots, logs, page speed, CPU profiles and
   throttling.
 
@@ -178,7 +178,7 @@ type stays out of the model, and every miss is an error, never a guess.
 [Picking elements with Jev](docs/jev.md) covers the benefits, what Jev sees,
 and tuning.
 
-## All 44 tools
+## All 39 tools
 
 Most tools take a `sessionId` first. Tools marked ⚙ need one of the optional
 background roles from [Deployment](docs/deployment.md).
@@ -198,8 +198,7 @@ turns passkey prompts down, so sites fall back to a password or a code.
 | Acting on it | `act`, `click`, `tap`, `swipe`, `type`, `select_option`, `upload_file`, `press_key`, `scroll`, `move_mouse`, `wait_for`, `evaluate` |
 | Logs ⚙ | `list_visits`, `list_console_messages`, `list_network_requests` |
 | Page speed and profiling | `measure_page`, `start_profiling`, `stop_profiling` |
-| Stealth | `set_stealth`, `get_stealth` |
-| Slow devices ⚙ | `set_emulation`, `get_emulation`, `add_init_script`, `remove_init_script` |
+| Session settings (stealth, humanized input, slow devices ⚙) | `configure_session` |
 | Human takeover ⚙ | `request_human_takeover`, `await_human_takeover` |
 | Guest grant ⚙ | `request_guest_grant`, `revoke_guest_grant` |
 | Saved logins | `save_browser_state`, `load_browser_state`, `list_browser_states`, `delete_browser_state` |
@@ -253,15 +252,13 @@ Find the JavaScript behind a slow or hung page:
 - `start_profiling({ sessionId, tabIndex?, samplingIntervalUs? })`: starts the V8 CPU profiler
 - `stop_profiling({ sessionId, tabIndex?, top?, terminateAfterMs?, timeout? })`: saves a `.cpuprofile` (open it in DevTools or speedscope.app) under `$STATE_DIR/logs/<sessionId>/profiles/` and returns long tasks, the hottest functions and time per script. If the page is hung, its script is stopped after `terminateAfterMs` (default 5000) so the profile can be collected
 
-**Stealth**
-- `set_stealth({ sessionId, enabled })`
-- `get_stealth({ sessionId })` → `{ stealth }`
-
-**Slow devices** ⚙ (applied by the `listener` role to every tab of the session, including ones opened later)
-- `set_emulation({ sessionId, cpuThrottlingRate?, network? })` → `{ cpuThrottlingRate, network, initScripts }`: CPU slowdown (1 to 100) and network throttling, a DevTools preset (`slow3g`, `slow4g`, `fast4g`, `offline`, `off`) or `{ latencyMs, downloadKbps, uploadKbps }`; in place on every open tab when it returns
-- `get_emulation({ sessionId })` → `{ cpuThrottlingRate, network, initScripts }`
-- `add_init_script({ sessionId, source })` → `{ id, ... }`: runs `source` in the main world at the start of every page load, before the page's own scripts, from each tab's next navigation
-- `remove_init_script({ sessionId, id })`
+**Session settings** (throttling and init scripts are applied by the `listener` role ⚙ to every tab of the session, including ones opened later)
+- `configure_session({ sessionId, stealth?, humanize?, cpuThrottlingRate?, network?, addInitScripts?, removeInitScripts? })` → `{ stealth, humanize, cpuThrottlingRate, network, initScripts, addedInitScripts? }`: with only `sessionId` it reads every setting; otherwise it applies just the fields given and returns the result. A bad field changes nothing and the error names it
+  - `stealth`: `true` drops the CDP Runtime domain to pass bot gates, at the cost of console capture and main-world `evaluate`
+  - `cpuThrottlingRate`: CPU slowdown, 1 to 100
+  - `network`: a DevTools preset (`slow3g`, `slow4g`, `fast4g`, `offline`, `off`) or `{ latencyMs, downloadKbps, uploadKbps }`; throttling is in place on every open tab when it returns
+  - `addInitScripts: [{ source }]`: runs each `source` in the main world at the start of every page load, before the page's own scripts, from each tab's next navigation; their ids come back in `addedInitScripts`
+  - `removeInitScripts: [id]`: ids from `initScripts`
 
 **Human takeover** ⚙ (needs the `takeover` role and `TAKEOVER_BASE_URL`)
 - `request_human_takeover({ sessionId, ttlMinutes? })` → `{ url, token, expiresAtMs }`: returns right away with a link
