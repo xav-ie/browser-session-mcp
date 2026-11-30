@@ -4,7 +4,7 @@ default: major
 
 # One configure_session tool for a session's settings
 
-Breaking: six tools are now one, `configure_session`, so there are 39 tools
+Breaking: five tools are now one, `configure_session`, so there are 39 tools
 instead of 44. Called with only `sessionId` it returns every setting; with any
 other field it applies just those and returns the settings that result. Every
 field is checked first, so a bad value changes nothing and the error names it.
