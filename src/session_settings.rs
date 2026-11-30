@@ -12,7 +12,7 @@ use crate::emulation::{self, Emulation, InitScript, NetworkConditions};
 /// The fields `configure_session` takes besides `sessionId`.
 pub const FIELDS: &[&str] = &[
     "stealth",
-    // "humanize" goes here.
+    "humanize",
     "cpuThrottlingRate",
     "network",
     "addInitScripts",
@@ -24,7 +24,7 @@ pub const FIELDS: &[&str] = &[
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct SettingsPatch {
     pub stealth: Option<bool>,
-    // humanize: Option<bool>, stored next to the stealth flag, goes here.
+    pub humanize: Option<bool>,
     pub cpu_throttling_rate: Option<f64>,
     /// `Some(None)` turns network throttling off.
     pub network: Option<Option<NetworkConditions>>,
@@ -42,6 +42,7 @@ impl SettingsPatch {
             match key.as_str() {
                 "sessionId" => {}
                 "stealth" => patch.stealth = Some(bool_field(key, value)?),
+                "humanize" => patch.humanize = Some(bool_field(key, value)?),
                 "cpuThrottlingRate" => {
                     patch.cpu_throttling_rate = Some(
                         value
@@ -212,6 +213,7 @@ mod tests {
         let patch = parse(json!({
             "sessionId": "ABC",
             "stealth": true,
+            "humanize": false,
             "cpuThrottlingRate": 4,
             "network": "slow4g",
             "addInitScripts": [{ "source": "window.a = 1" }],
@@ -219,6 +221,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(patch.stealth, Some(true));
+        assert_eq!(patch.humanize, Some(false));
         assert_eq!(patch.cpu_throttling_rate, Some(4.0));
         assert_eq!(patch.network, Some(emulation::preset("slow4g")));
         assert_eq!(patch.add_init_scripts, ["window.a = 1"]);
@@ -253,6 +256,7 @@ mod tests {
     fn errors_name_the_field() {
         assert!(err(json!({ "enabled": true })).contains("unknown field \"enabled\""));
         assert!(err(json!({ "stealth": "yes" })).contains("stealth must be"));
+        assert!(err(json!({ "humanize": 1 })).contains("humanize must be"));
         assert!(err(json!({ "cpuThrottlingRate": 0.5 })).contains("cpuThrottlingRate must be"));
         assert!(err(json!({ "cpuThrottlingRate": 101 })).contains("cpuThrottlingRate must be"));
         assert!(err(json!({ "network": "dialup" })).contains("unknown network preset"));

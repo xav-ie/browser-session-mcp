@@ -37,7 +37,6 @@ use std::time::Duration;
 use crate::chrome_ctx::ChromeContext;
 use crate::emulation::{InitScript, NetworkConditions};
 use crate::humanize::Rect;
-use crate::emulation::{InitScript, NetworkConditions};
 use crate::jev;
 use crate::logs::{self, LogKind, ReadOpts, SessionLogEntry};
 use crate::profiler;
@@ -2215,7 +2214,13 @@ impl BrowserSessionServer {
         let mut notes = Vec::new();
         let mut added = Vec::new();
         let emulation_fields = patch.emulation_fields();
-        let flag_fields: Vec<&str> = patch.stealth.map(|_| "stealth").into_iter().collect();
+        let flag_fields: Vec<&str> = [
+            patch.stealth.map(|_| "stealth"),
+            patch.humanize.map(|_| "humanize"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
 
         // Emulation and init scripts change in one write to the session
         // record, so they land together or not at all.
@@ -2249,14 +2254,26 @@ impl BrowserSessionServer {
         if let Some(enabled) = patch.stealth {
             takeover::set_stealth(&session_id, enabled)
                 .await
-                .map_err(|err| settings_stopped(&["stealth"], err, &emulation_fields, &[]))?;
+                .map_err(|err| {
+                    let skipped: Vec<&str> =
+                        patch.humanize.map(|_| "humanize").into_iter().collect();
+                    settings_stopped(&["stealth"], err, &emulation_fields, &skipped)
+                })?;
             notes.push(stealth_note(enabled).to_string());
         }
-        // humanize: apply `patch.humanize` here like stealth, and add it to
-        // `flag_fields` above.
+        if let Some(on) = patch.humanize {
+            takeover::set_humanize(&session_id, on)
+                .await
+                .map_err(|err| {
+                    let mut applied = emulation_fields.clone();
+                    applied.extend(patch.stealth.map(|_| "stealth"));
+                    settings_stopped(&["humanize"], err, &applied, &[])
+                })?;
+        }
 
         let out = SessionSettingsOut {
             stealth: takeover::is_stealth(&session_id).await,
+            humanize: takeover::is_humanize(&session_id).await,
             emulation: EmulationOut::from(rec),
             added_init_scripts: added,
         };
@@ -2812,7 +2829,9 @@ struct SessionSettingsOut {
     /// Whether stealth is on: no CDP Runtime domain, so no console capture
     /// and `evaluate` in an isolated world.
     stealth: bool,
-    // humanize: bool goes here.
+    /// Whether input is humanized: curved cursor paths, a typing rhythm and
+    /// wheel scrolling.
+    humanize: bool,
     #[serde(flatten)]
     emulation: EmulationOut,
     /// Ids of the init scripts this call added, in the order given.
@@ -2822,8 +2841,13 @@ struct SessionSettingsOut {
 
 impl SessionSettingsOut {
     fn describe(&self) -> String {
-        let stealth = if self.stealth { "on" } else { "off" };
-        format!("Stealth {stealth}, {}", self.emulation.describe())
+        let on_off = |on: bool| if on { "on" } else { "off" };
+        format!(
+            "Stealth {}, humanize {}, {}",
+            on_off(self.stealth),
+            on_off(self.humanize),
+            self.emulation.describe()
+        )
     }
 }
 
@@ -7177,7 +7201,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "configure_session",
-            "Read or change a session's settings: stealth, CPU and network throttling, and init scripts. With only sessionId it changes nothing and returns every setting (a new session has stealth off, no throttling and no init scripts). With any other field it applies just those fields, keeps the rest, and returns the settings that result. Every field is checked before anything changes, so a bad value changes nothing and the error names the field. Settings apply to every tab of the session, open now or opened later (popups included), until changed or the session closes.\n\nStealth: `stealth: true` disables the CDP Runtime domain (removes the Runtime.enable automation tell that anti-bot systems like Cloudflare detect); load and navigate pages in this mode to pass CDP-based bot gates. The cost is no console capture, and `evaluate` runs in an isolated world (can't read page globals like window.dataLayer). `stealth: false` brings both back, with the CDP tell. Typical flow: stealth true, navigate, stealth false, evaluate. Leave it off for sites without bot detection, and read it before evaluate or list_console_messages, whose behavior it changes.\n\nThrottling measures a page as a slow phone or connection sees it (load time, hydration, layout shift, flaky taps); it is in place when this returns, so navigate right after. Typical mid-range phone: cpuThrottlingRate 4 with network \"slow4g\" and useMobileUA on open_browser_session. cpuThrottlingRate 1 and network \"off\" stop throttling.\n\nInit scripts run JavaScript at the start of every page load, before any of the page's own scripts, in the page's main world (the page sees what they define). Use them to record timings or DOM changes from the very first moment of a load (a MutationObserver, PerformanceObserver or console hook writing to a window global you read later with evaluate), or to stub an API before the page uses it. They take effect from each tab's next navigation, not the page already loaded. `addInitScripts` returns their ids in `addedInitScripts`; `removeInitScripts` takes ids from `initScripts`, and fails on an id the session doesn't have. Throttling and init scripts need the listener role, and fail if no tab confirms within 5s.",
+            "Read or change a session's settings: stealth, humanized input, CPU and network throttling, and init scripts. With only sessionId it changes nothing and returns every setting (a new session has stealth off, humanize on unless open_browser_session turned it off, no throttling and no init scripts). With any other field it applies just those fields, keeps the rest, and returns the settings that result. Every field is checked before anything changes, so a bad value changes nothing and the error names the field. Settings apply to every tab of the session, open now or opened later (popups included), until changed or the session closes.\n\nStealth: `stealth: true` disables the CDP Runtime domain (removes the Runtime.enable automation tell that anti-bot systems like Cloudflare detect); load and navigate pages in this mode to pass CDP-based bot gates. The cost is no console capture, and `evaluate` runs in an isolated world (can't read page globals like window.dataLayer). `stealth: false` brings both back, with the CDP tell. Typical flow: stealth true, navigate, stealth false, evaluate. Leave it off for sites without bot detection, and read it before evaluate or list_console_messages, whose behavior it changes.\n\nThrottling measures a page as a slow phone or connection sees it (load time, hydration, layout shift, flaky taps); it is in place when this returns, so navigate right after. Typical mid-range phone: cpuThrottlingRate 4 with network \"slow4g\" and useMobileUA on open_browser_session. cpuThrottlingRate 1 and network \"off\" stop throttling.\n\nInit scripts run JavaScript at the start of every page load, before any of the page's own scripts, in the page's main world (the page sees what they define). Use them to record timings or DOM changes from the very first moment of a load (a MutationObserver, PerformanceObserver or console hook writing to a window global you read later with evaluate), or to stub an API before the page uses it. They take effect from each tab's next navigation, not the page already loaded. `addInitScripts` returns their ids in `addedInitScripts`; `removeInitScripts` takes ids from `initScripts`, and fails on an id the session doesn't have. Throttling and init scripts need the listener role, and fail if no tab confirms within 5s.",
             object_schema(
                 &[
                     session_id,
@@ -7186,7 +7210,11 @@ fn tool_defs() -> Vec<Tool> {
                         &bool_t,
                         "true turns stealth on, false turns it off.",
                     ),
-                    // "humanize" goes here.
+                    (
+                        "humanize",
+                        &bool_t,
+                        "true makes input look human (curved cursor paths, a typing rhythm, wheel scrolling; a click takes about half a second), false makes it instant. On by default.",
+                    ),
                     (
                         "cpuThrottlingRate",
                         &num_t,

@@ -114,8 +114,8 @@ removes the common headless/automation tells:
 ### Humanized input
 
 Bot detection also watches how input moves, so by default it moves like a
-person's (`humanize: false` on `open_browser_session` turns it off for the
-session's life, for speed on sites that don't care):
+person's (`humanize: false` on `open_browser_session` or `configure_session` turns
+it off, for speed on sites that don't care):
 
 - **The mouse travels.** A click moves the cursor from where it last was (or
   from the edge of the screen nearest the target) along a curved path timed

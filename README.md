@@ -198,7 +198,7 @@ turns passkey prompts down, so sites fall back to a password or a code.
 | Acting on it | `act`, `click`, `tap`, `swipe`, `type`, `select_option`, `upload_file`, `press_key`, `scroll`, `move_mouse`, `wait_for`, `evaluate` |
 | Logs ⚙ | `list_visits`, `list_console_messages`, `list_network_requests` |
 | Page speed and profiling | `measure_page`, `start_profiling`, `stop_profiling` |
-| Session settings (stealth, slow devices ⚙) | `configure_session` |
+| Session settings (stealth, humanized input, slow devices ⚙) | `configure_session` |
 | Human takeover ⚙ | `request_human_takeover`, `await_human_takeover` |
 | Guest grant ⚙ | `request_guest_grant`, `revoke_guest_grant` |
 | Saved logins | `save_browser_state`, `load_browser_state`, `list_browser_states`, `delete_browser_state` |
@@ -253,7 +253,7 @@ Find the JavaScript behind a slow or hung page:
 - `stop_profiling({ sessionId, tabIndex?, top?, terminateAfterMs?, timeout? })`: saves a `.cpuprofile` (open it in DevTools or speedscope.app) under `$STATE_DIR/logs/<sessionId>/profiles/` and returns long tasks, the hottest functions and time per script. If the page is hung, its script is stopped after `terminateAfterMs` (default 5000) so the profile can be collected
 
 **Session settings** (throttling and init scripts are applied by the `listener` role ⚙ to every tab of the session, including ones opened later)
-- `configure_session({ sessionId, stealth?, cpuThrottlingRate?, network?, addInitScripts?, removeInitScripts? })` → `{ stealth, cpuThrottlingRate, network, initScripts, addedInitScripts? }`: with only `sessionId` it reads every setting; otherwise it applies just the fields given and returns the result. A bad field changes nothing and the error names it
+- `configure_session({ sessionId, stealth?, humanize?, cpuThrottlingRate?, network?, addInitScripts?, removeInitScripts? })` → `{ stealth, humanize, cpuThrottlingRate, network, initScripts, addedInitScripts? }`: with only `sessionId` it reads every setting; otherwise it applies just the fields given and returns the result. A bad field changes nothing and the error names it
   - `stealth`: `true` drops the CDP Runtime domain to pass bot gates, at the cost of console capture and main-world `evaluate`
   - `cpuThrottlingRate`: CPU slowdown, 1 to 100
   - `network`: a DevTools preset (`slow3g`, `slow4g`, `fast4g`, `offline`, `off`) or `{ latencyMs, downloadKbps, uploadKbps }`; throttling is in place on every open tab when it returns

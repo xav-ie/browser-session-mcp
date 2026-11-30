@@ -80,13 +80,13 @@ handled: after `terminateAfterMs` (default 5000) the stuck script is terminated
 so the profile still comes back.
 
 **Session settings** — `configure_session({ sessionId })` reads stealth,
-throttling and init scripts; pass any of `stealth`, `cpuThrottlingRate`,
+humanize, throttling and init scripts; pass any of `stealth`, `humanize`, `cpuThrottlingRate`,
 `network`, `addInitScripts` or `removeInitScripts` to change just those, and it
 returns the settings that result. Leave stealth as-is unless a site is tripping
 bot gates.
 Input is humanized by default (a curved cursor path, a typing rhythm, wheel
 scrolling), so a click takes about half a second; open the session with
-`humanize: false` only when speed matters and the site has no bot detection.
+`humanize: false` (or set it with `configure_session`) only when speed matters and the site has no bot detection.
 
 **Slow devices** (needs the `listener` daemon) — `configure_session` with
 `cpuThrottlingRate` and `network` throttles every tab of the session, including
