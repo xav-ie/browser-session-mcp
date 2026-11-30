@@ -1,4 +1,60 @@
 # Changelog
+## 0.2.0 (2026-11-30)
+
+### Breaking Changes
+
+#### One configure_session tool for a session's settings
+
+Breaking: six tools are now one, `configure_session`, so there are 39 tools
+instead of 44. Called with only `sessionId` it returns every setting; with any
+other field it applies just those and returns the settings that result. Every
+field is checked first, so a bad value changes nothing and the error names it.
+It also takes `humanize`, to switch humanized input on or off after
+`open_browser_session`.
+
+| Old | New |
+|---|---|
+| `set_stealth({ sessionId, enabled })` | `configure_session({ sessionId, stealth })` |
+| `get_stealth({ sessionId })` | `configure_session({ sessionId })`, read `stealth` |
+| `set_emulation({ sessionId, cpuThrottlingRate?, network? })` | `configure_session({ sessionId, cpuThrottlingRate?, network? })` |
+| `get_emulation({ sessionId })` | `configure_session({ sessionId })` |
+| `add_init_script({ sessionId, source })` → `{ id }` | `configure_session({ sessionId, addInitScripts: [{ source }] })` → `{ addedInitScripts: [id] }` |
+| `remove_init_script({ sessionId, id })` | `configure_session({ sessionId, removeInitScripts: [id] })` |
+
+### Features
+
+#### Guest grants: drive a tab group in someone's own Chrome
+
+- `request_guest_grant` returns a link a person pastes into a new unpacked
+  Chrome extension (`extension/`). Once they accept, `navigate`,
+  `take_snapshot`, `take_screenshot`, `click` and `type` work on their tabs
+  with the `guest-…` session id, and `revoke_guest_grant` ends it.
+- Their logins never leave their machine, and the extension enforces every
+  limit: a CDP allowlist with no scripts or cookies, the grant's URL patterns,
+  a hard denylist of sign-in, security, token and billing pages, and in ask
+  mode their approval before every click and Enter.
+- The takeover daemon relays it; nothing else to configure.
+
+#### Input that looks like a person's
+
+- Clicks, typing, dropdowns and scrolling move like a person's by default, so
+  bot detection that watches input sees one: the cursor travels a curved,
+  Fitts-timed path from where it last was and holds the button, keys follow
+  a typing rhythm (text over 60 characters is pasted), and the page is
+  scrolled to targets with the mouse wheel. `humanize: false` on
+  `open_browser_session` turns it off for speed.
+- `select_option` chooses a native dropdown's option with a click and the
+  keyboard, so the page sees trusted input and change events, and says so
+  when it had to set the value directly instead.
+- Capitals and symbols such as `!` are typed with Shift held, a pressed mouse
+  button reports a real mouse's pressure, and a field is focused by the click
+  that lands in it.
+- An element already in full view is no longer scrolled before a click.
+- The window's size and place agree with the screen's, which is now a common
+  desktop size rather than the page's.
+- A Safari phone preset (`iphone-15`, `iphone-se`, `ipad-air`) stays a touch
+  phone when its viewport is applied again.
+
 ## 0.1.24 (2026-11-18)
 
 ### Fixes
