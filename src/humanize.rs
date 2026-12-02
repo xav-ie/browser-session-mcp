@@ -428,6 +428,8 @@ struct State {
     saved: Option<(f64, f64)>,
     buttons: i64,
     rng: Rng,
+    /// Device pixels per CSS pixel, which mouse points are snapped to.
+    dpr: f64,
 }
 
 tokio::task_local! {
@@ -449,6 +451,15 @@ pub async fn scope<F: Future>(session: Option<&str>, f: F) -> F::Output {
         ),
         None => (true, None),
     };
+    let dpr = match session {
+        Some(id) => crate::state::read_session(&crate::state::sessions_dir(), id)
+            .await
+            .and_then(|r| r.viewport)
+            .map(|v| v.scale)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0),
+        None => 1.0,
+    };
     let state = State {
         session: session.map(str::to_string),
         on,
@@ -456,6 +467,7 @@ pub async fn scope<F: Future>(session: Option<&str>, f: F) -> F::Output {
         saved: cursor,
         buttons: 0,
         rng: Rng::fresh(),
+        dpr,
     };
     let (out, end) = STATE
         .scope(RefCell::new(state), async {
@@ -545,12 +557,25 @@ pub async fn mouse_event(
     Ok(())
 }
 
+/// `at` moved to the nearest whole device pixel, where a real mouse's
+/// events land: at a pixel ratio of 1 a mouse never reports a fractional
+/// clientX, and path points computed in floating point would.
+fn on_pixel((x, y): (f64, f64), dpr: f64) -> (f64, f64) {
+    ((x * dpr).round() / dpr, (y * dpr).round() / dpr)
+}
+
+/// This call's pixel ratio, 1 outside a scope.
+fn dpr() -> f64 {
+    STATE.try_with(|s| s.borrow().dpr).unwrap_or(1.0)
+}
+
 /// The event [`mouse_event`] sends, noting the buttons and cursor it leaves.
 fn mouse_params(
     kind: DispatchMouseEventType,
-    (x, y): (f64, f64),
+    at: (f64, f64),
     button: MouseButton,
 ) -> Result<DispatchMouseEventParams> {
+    let (x, y) = on_pixel(at, dpr());
     let held = STATE.try_with(|s| s.borrow().buttons).unwrap_or(0);
     let bit = button_bit(&button);
     let (buttons, button, clicks) = match kind {
@@ -582,6 +607,7 @@ fn mouse_params(
 
 /// One wheel notch (or the whole delta, unhumanized) at `at`.
 pub async fn wheel(page: &Page, at: (f64, f64), dx: f64, dy: f64) -> Result<()> {
+    let at = on_pixel(at, dpr());
     let held = STATE.try_with(|s| s.borrow().buttons).unwrap_or(0);
     let params = DispatchMouseEventParams::builder()
         .r#type(DispatchMouseEventType::MouseWheel)
@@ -769,6 +795,26 @@ pub async fn pointer_over_page(page: &Page, at: Option<(f64, f64)>) -> Result<(f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_points_land_on_whole_device_pixels() {
+        assert_eq!(on_pixel((10.4, 20.6), 1.0), (10.0, 21.0));
+        // At 2x a half CSS pixel is a whole device pixel.
+        assert_eq!(on_pixel((10.4, 20.6), 2.0), (10.5, 20.5));
+        // At 3x every point is a whole number of thirds.
+        let (x, y) = on_pixel((7.1234, 3.9), 3.0);
+        assert!(
+            ((x * 3.0) - (x * 3.0).round()).abs() < 1e-9
+                && ((y * 3.0) - (y * 3.0).round()).abs() < 1e-9
+        );
+        // A path keeps its shape: no point moves more than half a device pixel.
+        let mut rng = Rng::fresh();
+        for p in mouse_path((12.3, 45.6), (812.7, 401.2), 40.0, &mut rng) {
+            let (x, y) = on_pixel((p.x, p.y), 1.0);
+            assert!((x - p.x).abs() <= 0.5 && (y - p.y).abs() <= 0.5);
+            assert_eq!(x.fract(), 0.0);
+        }
+    }
 
     fn keys(text: &str) -> Vec<KeySpec> {
         text.chars()

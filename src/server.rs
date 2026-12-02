@@ -449,6 +449,7 @@ impl BrowserSessionServer {
             None => bail!("`url` is required (or `reload: true` to load the current page again)"),
         };
         let timeout_ms = optional_u64(&args, "timeout").unwrap_or(NAVIGATE_TIMEOUT_MS);
+        let started = tokio::time::Instant::now();
         let page = sessions.active_page(&session_id).await?;
         let until = optional_str(&args, "waitUntil")
             .unwrap_or("load")
@@ -526,10 +527,51 @@ impl BrowserSessionServer {
             })?;
         }
         // A page mid-redirect has no document to read; it reports nothing.
-        let report = iso_eval_top(&page, navigation::REPORT_FN)
-            .await
-            .map(|v| navigation::Report::from_value(&v))
-            .unwrap_or_default();
+        let read_report = || async {
+            iso_eval_top(&page, navigation::REPORT_FN)
+                .await
+                .map(|v| navigation::Report::from_value(&v))
+                .ok()
+        };
+        let mut report = read_report().await.unwrap_or_default();
+        // A bot check (DataDome's interstitial, Cloudflare's "Just a moment")
+        // often passes a real browser through by itself a few seconds later:
+        // give it that long before calling the page blocked.
+        if report.blocked.as_deref() == Some("challenge") {
+            let left = Duration::from_millis(timeout_ms).saturating_sub(started.elapsed());
+            let wait = left.min(Duration::from_millis(CHALLENGE_WAIT_MS));
+            let waited = tokio::time::Instant::now();
+            let challenge = (report.url.clone(), report.status);
+            let mut cleared = None;
+            while waited.elapsed() < wait {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                // Mid-redirect there is no document to read yet.
+                let Some(now) = read_report().await else {
+                    continue;
+                };
+                if now.blocked.as_deref() != Some("challenge") {
+                    cleared = Some(now);
+                    break;
+                }
+            }
+            let secs = waited.elapsed().as_secs_f64();
+            match cleared {
+                Some(mut now) => {
+                    // A check that swaps its content in place leaves the
+                    // document's own status, the challenge's, behind.
+                    if (now.url.clone(), now.status) == challenge
+                        && now.status.is_some_and(|s| s >= 400)
+                    {
+                        now.status = None;
+                    }
+                    note.push_str(&format!(" A bot check cleared itself after {secs:.1}s."));
+                    report = now;
+                }
+                None => note.push_str(&format!(
+                    " It was still a bot check after waiting {secs:.1}s for it to clear."
+                )),
+            }
+        }
         let resolved_url = match report.url.clone() {
             Some(u) => u,
             None => page.url().await?.unwrap_or(url),
@@ -6669,6 +6711,10 @@ impl Drop for InFlight {
     }
 }
 
+/// How long `navigate` waits for a bot check to pass the browser through by
+/// itself before reporting the page blocked.
+const CHALLENGE_WAIT_MS: u64 = 8_000;
+
 /// A request open this long no longer counts against the network going
 /// quiet.
 const LONG_REQUEST_MS: u64 = 5_000;
@@ -6948,7 +6994,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "navigate",
-            "Load a URL in the session's active tab (or, with `reload`, the current page again) and return once the page's load event fires, or with `waitUntil: networkidle` once its requests go quiet, or once `text` shows. Use new_page instead to keep the current page and load the URL in a new tab. If every tab was closed, a new one is opened. `url` must be absolute (https://, http://, data:, about:); the same URL as the current one loads it again, and one that differs only in its #fragment changes the fragment without loading. Returns the final url after any redirects, the page's `title`, the HTTP `status` of its document, `blocked` (\"challenge\" for a bot check or access-denied wall, \"login\" for a sign-in form) so a separate look at the page isn't needed, and `stillLoading` when the page showed but hadn't finished within `timeout` (not an error: its content is there, a slow image or script held the load event). Fails with Chrome's net error (e.g. net::ERR_NAME_NOT_RESOLVED) if the page can't load, or if the site doesn't answer within `timeout`; the session stays open either way. Inside the browser's container, localhost is the container itself.",
+            "Load a URL in the session's active tab (or, with `reload`, the current page again) and return once the page's load event fires, or with `waitUntil: networkidle` once its requests go quiet, or once `text` shows. Use new_page instead to keep the current page and load the URL in a new tab. If every tab was closed, a new one is opened. `url` must be absolute (https://, http://, data:, about:); the same URL as the current one loads it again, and one that differs only in its #fragment changes the fragment without loading. Returns the final url after any redirects, the page's `title`, the HTTP `status` of its document, `blocked` (\"challenge\" for a bot check or access-denied wall, \"login\" for a sign-in form) so a separate look at the page isn't needed (a bot check that passes the browser on by itself, as DataDome's and Cloudflare's often do, is waited out for up to 8 s first), and `stillLoading` when the page showed but hadn't finished within `timeout` (not an error: its content is there, a slow image or script held the load event). Fails with Chrome's net error (e.g. net::ERR_NAME_NOT_RESOLVED) if the page can't load, or if the site doesn't answer within `timeout`; the session stays open either way. Inside the browser's container, localhost is the container itself.",
             object_schema(
                 &[
                     session_id,

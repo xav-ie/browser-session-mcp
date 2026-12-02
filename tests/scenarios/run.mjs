@@ -38,6 +38,14 @@ const server = http.createServer((req, res) => {
     req.on("end", () => res.writeHead(204).end());
     return;
   }
+  // Bot checks, as DataDome and Cloudflare answer: a 403 "Just a moment"
+  // page that passes the browser on to the content by itself, and one that
+  // never does.
+  if (name === "check-clears" || name === "check-stays") {
+    const next = name === "check-clears" ? "<script>setTimeout(() => location.replace('/home.html'), 1500)</script>" : "";
+    res.writeHead(403, { "content-type": "text/html" }).end(`<title>Just a moment...</title><p>Checking if the site connection is secure</p>${next}`);
+    return;
+  }
   // An image that never finishes, holding back a page's load event.
   if (name === "never.png") return;
   // An API that takes a while, for pages that fill themselves in.
@@ -233,12 +241,38 @@ const SCENARIOS = [
       expect(home.status === 200 && home.title && !home.blocked, `a plain page: ${JSON.stringify(home)}`);
       const missing = await call("navigate", { sessionId, url: `${SITE}/nope.html` });
       expect(missing.status === 404, `a missing page reports 404: ${JSON.stringify(missing)}`);
-      const wall = await call("navigate", { sessionId, url: `${SITE}/challenge.html` });
+      // A check that never clears; a short timeout bounds the wait for it to.
+      const wall = await call("navigate", { sessionId, url: `${SITE}/challenge.html`, timeout: 2500 });
       expect(wall.blocked === "challenge", `a bot check: ${JSON.stringify(wall)}`);
       const login = await call("navigate", { sessionId, url: `${SITE}/login.html` });
       expect(login.blocked === "login", `a sign-in form: ${JSON.stringify(login)}`);
       const bad = await raw("navigate", { sessionId, url: "http://nonexistent.invalid/" });
       expect(bad.isError && text(bad).includes(sessionId), `a failed load names the session, still open: ${text(bad).slice(0, 200)}`);
+    },
+  },
+  {
+    id: "whole-pixel-mouse",
+    about: "A humanized mouse reports whole-pixel positions, as a real one does at a pixel ratio of 1",
+    async run({ call, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: `${SITE}/pointer.html` });
+      await call("click", { sessionId, selector: "#far" });
+      await call("click", { sessionId, selector: "#near" });
+      const moves = await js(call, sessionId, "window.__moves");
+      expect(moves.length > 10, `the mouse travelled a path: ${moves.length} moves`);
+      const off = moves.filter(([x, y]) => !Number.isInteger(x) || !Number.isInteger(y));
+      expect(off.length === 0, `every move is on a whole pixel: ${JSON.stringify(off.slice(0, 5))}`);
+    },
+  },
+  {
+    id: "navigate-bot-check",
+    about: "navigate waits for a bot check that passes the browser on by itself, and reports one that doesn't as blocked",
+    async run({ call, session }) {
+      const sessionId = await session();
+      const cleared = await call("navigate", { sessionId, url: `${SITE}/check-clears` });
+      expect(!cleared.blocked && cleared.url.endsWith("/home.html") && cleared.status === 200, `the cleared check reports the page behind it: ${JSON.stringify(cleared)}`);
+      const stays = await call("navigate", { sessionId, url: `${SITE}/check-stays`, timeout: 4000 });
+      expect(stays.blocked === "challenge" && stays.status === 403, `a check that stays is blocked: ${JSON.stringify(stays)}`);
     },
   },
   {

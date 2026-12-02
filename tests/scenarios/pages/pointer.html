@@ -1,0 +1,10 @@
+<!doctype html>
+<title>Pointer</title>
+<!-- Logs where the mouse reports it is, as a page that watches input does. -->
+<style>#far { position: absolute; left: 700px; top: 420px; }</style>
+<button id="near">Near</button>
+<button id="far">Far</button>
+<script>
+  window.__moves = [];
+  addEventListener("pointermove", (e) => __moves.push([e.clientX, e.clientY]), true);
+</script>
