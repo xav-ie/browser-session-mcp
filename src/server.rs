@@ -667,12 +667,18 @@ impl BrowserSessionServer {
         } else {
             bail!("click requires either `selector` or both `x` and `y`");
         };
+        let settle = Settle::parse(&page, &args).await?;
         let before = before_action(&page).await;
         let hit = check_point(&page, &mut aim.at, aim.css.as_deref(), &label).await?;
         click_aim(&page, &aim, MouseButton::Left)
             .await
             .with_context(|| format!("clicking {label}"))?;
-        let after = after_action(&page, before, Some(hit), (&sessions, &session_id)).await;
+        let settled = match settle {
+            Some(s) => Some(s.finish(&page).await),
+            None => None,
+        };
+        let mut after = after_action(&page, before, Some(hit), (&sessions, &session_id)).await;
+        after.settled = settled;
         Ok(ok_text_struct(
             after.render(&format!("Clicked {label}")),
             after,
@@ -701,6 +707,7 @@ impl BrowserSessionServer {
         let repeat = optional_u64(&args, "repeat")
             .unwrap_or(1)
             .clamp(1, MAX_KEY_REPEAT);
+        let settle = Settle::parse(&page, &args).await?;
         let mut trail = Vec::new();
         for i in 0..repeat {
             dispatch_key(&page, &key)
@@ -717,7 +724,12 @@ impl BrowserSessionServer {
             }
         }
         let on = note.map(|n| format!(" on {n}")).unwrap_or_default();
+        let settled = match settle {
+            Some(s) => Some(s.finish(&page).await),
+            None => None,
+        };
         let mut after = after_action(&page, before, None, (&sessions, &session_id)).await;
+        after.settled = settled;
         let times = if repeat > 1 {
             format!(" {repeat} times")
         } else {
@@ -764,12 +776,18 @@ impl BrowserSessionServer {
         } else {
             bail!("tap requires either `selector` or both `x` and `y`");
         };
+        let settle = Settle::parse(&page, &args).await?;
         let before = before_action(&page).await;
         let hit = check_point(&page, &mut at, target.as_deref(), &label).await?;
         touch_tap(&page, at)
             .await
             .with_context(|| format!("tapping {label}"))?;
-        let after = after_action(&page, before, Some(hit), (&sessions, &session_id)).await;
+        let settled = match settle {
+            Some(s) => Some(s.finish(&page).await),
+            None => None,
+        };
+        let mut after = after_action(&page, before, Some(hit), (&sessions, &session_id)).await;
+        after.settled = settled;
         Ok(ok_text_struct(
             after.render(&format!("Tapped {label}")),
             after,
@@ -1729,8 +1747,13 @@ impl BrowserSessionServer {
         }
         let page = sessions.active_page(&session_id).await?;
         if let Some(s) = selector {
-            wait_for_selector(&page, &s, timeout).await?;
-            return Ok(ok_text(format!("Matched selector {s}")));
+            let state = SelectorState::parse(optional_str(&args, "state"))?;
+            wait_for_selector_state(&page, &s, state, timeout).await?;
+            return Ok(ok_text(match state {
+                SelectorState::Attached => format!("Matched selector {s}"),
+                SelectorState::Visible => format!("{s} is showing"),
+                SelectorState::Hidden => format!("{s} is gone or hidden"),
+            }));
         }
         if let Some(expr) = expression {
             // Run like `evaluate` (main world, or isolated on stealth
@@ -1773,29 +1796,7 @@ impl BrowserSessionServer {
             return Ok(ok_text(format!("`{expr}` became {last}")));
         }
         let needle = text.unwrap();
-        let body = text_shown_fn(&needle);
-        let page = &page;
-        let body = &body;
-        wait_until(
-            || async move {
-                if iso_eval_top(page, body).await?.as_bool().unwrap_or(false) {
-                    return Ok(true);
-                }
-                for frame in crate::frames::closed(page).await {
-                    if crate::frames::eval(&frame, body)
-                        .await
-                        .ok()
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                    {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            },
-            timeout,
-        )
-        .await?;
+        wait_for_text(&page, &needle, timeout).await?;
         Ok(ok_text(format!("Matched text \"{needle}\"")))
     }
 
@@ -5689,6 +5690,9 @@ struct AfterAction {
     /// select_option or click.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     options: Option<Vec<String>>,
+    /// With `waitFor`: how the wait after the action went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settled: Option<String>,
 }
 
 const AFTER_ACTION_SETTLE_MS: u64 = 250;
@@ -5928,6 +5932,7 @@ async fn after_action(
         answered,
         rejected,
         changed,
+        settled: None,
     }
 }
 
@@ -5974,6 +5979,10 @@ impl AfterAction {
                 plural(o.len()),
                 option_list(o)
             ));
+        }
+        if let Some(w) = &self.settled {
+            s.push(' ');
+            s.push_str(w);
         }
         s
     }
@@ -6377,6 +6386,198 @@ async fn wait_for_selector(page: &Page, selector: &str, timeout_ms: u64) -> Resu
     }
 }
 
+/// Wait until `needle` shows in the visible text of the tab's top document
+/// or one of the frames page scripts can't reach. The check of wait_for's
+/// `text` and of `waitFor.text` after an action.
+async fn wait_for_text(page: &Page, needle: &str, timeout_ms: u64) -> Result<()> {
+    let body = text_shown_fn(needle);
+    let body = &body;
+    wait_until(
+        || async move {
+            if iso_eval_top(page, body).await?.as_bool().unwrap_or(false) {
+                return Ok(true);
+            }
+            for frame in crate::frames::closed(page).await {
+                if crate::frames::eval(&frame, body)
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        },
+        timeout_ms,
+    )
+    .await
+}
+
+/// What a selector wait waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectorState {
+    /// Something matches, shown or not.
+    Attached,
+    /// Something matches and shows: it has a box, and isn't
+    /// `visibility: hidden` or see-through.
+    Visible,
+    /// Nothing that matches shows (a spinner or a dialog gone).
+    Hidden,
+}
+
+impl SelectorState {
+    fn parse(s: Option<&str>) -> Result<Self> {
+        Ok(match s.unwrap_or("attached") {
+            "attached" => Self::Attached,
+            "visible" => Self::Visible,
+            "hidden" => Self::Hidden,
+            other => bail!("unknown state `{other}` (use attached, visible or hidden)"),
+        })
+    }
+}
+
+/// [`wait_for_selector`], or for a match to show or to be gone. Showing and
+/// gone are judged in the frame the call works in, else the top document.
+async fn wait_for_selector_state(
+    page: &Page,
+    selector: &str,
+    state: SelectorState,
+    timeout_ms: u64,
+) -> Result<()> {
+    if state == SelectorState::Attached {
+        return wait_for_selector(page, selector, timeout_ms).await;
+    }
+    let decl = format!(
+        "function() {{ {deep} var h = __bsDeep({css}), el = h && h.el; \
+         var shows = !!el && el.getClientRects().length > 0 && \
+           getComputedStyle(el).visibility !== 'hidden' && parseFloat(getComputedStyle(el).opacity) !== 0; \
+         return {want} ? shows : !shows; }}",
+        deep = jev::DEEP_FIND_JS,
+        css = serde_json::to_string(selector).unwrap_or_else(|_| "''".to_string()),
+        want = state == SelectorState::Visible,
+    );
+    let decl = &decl;
+    wait_until(
+        || async move {
+            let v = match crate::frames::current() {
+                Some(frame) => crate::frames::eval(&frame, decl).await,
+                None => iso_eval_top(page, decl).await,
+            };
+            Ok(v?.as_bool().unwrap_or(false))
+        },
+        timeout_ms,
+    )
+    .await
+    .with_context(|| {
+        let what = if state == SelectorState::Visible {
+            "to show"
+        } else {
+            "to go away"
+        };
+        format!("waiting for {selector} {what}")
+    })
+}
+
+/// An action's `waitFor`: what to wait for once it's done, so a page that
+/// updates after a click is read settled, without a fixed pause. Parsed
+/// before the action, so a network wait counts the requests it starts.
+struct Settle {
+    selector: Option<(String, SelectorState)>,
+    text: Option<String>,
+    network: Option<InFlight>,
+    timeout_ms: u64,
+}
+
+impl Settle {
+    async fn parse(page: &Page, args: &JsonObject) -> Result<Option<Self>> {
+        let Some(spec) = args.get("waitFor") else {
+            return Ok(None);
+        };
+        let spec = spec
+            .as_object()
+            .ok_or_else(|| anyhow!("`waitFor` must be an object like {{ text: \"Saved\" }}"))?;
+        for key in spec.keys() {
+            if !matches!(
+                key.as_str(),
+                "selector" | "state" | "text" | "networkIdle" | "timeout"
+            ) {
+                bail!(
+                    "unknown waitFor field {key:?}; it takes selector, state, text, networkIdle and timeout"
+                );
+            }
+        }
+        let selector = match optional_str(spec, "selector") {
+            Some(s) => Some((
+                s.to_string(),
+                SelectorState::parse(optional_str(spec, "state"))?,
+            )),
+            None => None,
+        };
+        let text = optional_str(spec, "text").map(str::to_string);
+        let network = if optional_bool(spec, "networkIdle").unwrap_or(false) {
+            Some(InFlight::watch(page).await?)
+        } else {
+            None
+        };
+        if selector.is_none() && text.is_none() && network.is_none() {
+            bail!("`waitFor` needs selector, text or networkIdle: true");
+        }
+        let timeout_ms = optional_u64(spec, "timeout")
+            .unwrap_or(10_000)
+            .min(MAX_PAUSE_MS);
+        Ok(Some(Self {
+            selector,
+            text,
+            network,
+            timeout_ms,
+        }))
+    }
+
+    /// Wait for everything asked, within one timeout, and say how it went.
+    /// The action is done either way, so a wait that runs out is reported,
+    /// not an error: failing would invite doing the action again.
+    async fn finish(self, page: &Page) -> String {
+        let started = tokio::time::Instant::now();
+        let left = |started: tokio::time::Instant| {
+            self.timeout_ms
+                .saturating_sub(started.elapsed().as_millis() as u64)
+        };
+        let mut missed = Vec::new();
+        if let Some(inflight) = &self.network {
+            if !inflight.idle(left(started)).await {
+                missed.push("the network to go quiet".to_string());
+            }
+        }
+        if let Some((sel, state)) = &self.selector {
+            if wait_for_selector_state(page, sel, *state, left(started))
+                .await
+                .is_err()
+            {
+                missed.push(match state {
+                    SelectorState::Attached => format!("{sel} to appear"),
+                    SelectorState::Visible => format!("{sel} to show"),
+                    SelectorState::Hidden => format!("{sel} to go away"),
+                });
+            }
+        }
+        if let Some(text) = &self.text {
+            if wait_for_text(page, text, left(started)).await.is_err() {
+                missed.push(format!("\"{text}\" to show"));
+            }
+        }
+        let secs = started.elapsed().as_secs_f64();
+        if missed.is_empty() {
+            format!("Then the page settled in {secs:.1}s.")
+        } else {
+            format!(
+                "Then waited {secs:.1}s, but timed out waiting for {}; the page may still be updating.",
+                missed.join(" and ")
+            )
+        }
+    }
+}
+
 /// Requests a tab has in flight, tracked from Chrome's network events from
 /// when it was made: resource timing only lists a request once it finishes,
 /// so it can't tell a page waiting on a slow call from one that's done.
@@ -6533,6 +6734,21 @@ fn tool_defs() -> Vec<Tool> {
         ("minimum", json!(0)),
     ]);
     let num_t = obj(&[("type", Value::String("number".into()))]);
+    // An action's `waitFor` (see Settle).
+    let wait_after_t = obj(&[
+        ("type", Value::String("object".into())),
+        (
+            "properties",
+            json!({
+                "selector": { "type": "string", "description": "CSS selector to wait for." },
+                "state": { "type": "string", "enum": ["attached", "visible", "hidden"], "description": "With selector: attached (default) waits for a match, visible for one that shows, hidden for none showing (a spinner gone)." },
+                "text": { "type": "string", "description": "Text to wait for in the page (case-sensitive)." },
+                "networkIdle": { "type": "boolean", "description": "Wait until the requests the action started go quiet." },
+                "timeout": { "type": "integer", "minimum": 1, "description": "Milliseconds for all of it, at most 25000. Default 10000." }
+            }),
+        ),
+        ("additionalProperties", json!(false)),
+    ]);
     let url_t = obj(&[
         ("type", Value::String("string".into())),
         ("format", Value::String("uri".into())),
@@ -6684,7 +6900,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "list_browser_sessions",
-            "List every open browser session on the shared Chrome, sorted by sessionId, including ones opened by other agents; it takes no arguments. Use it to recover a lost sessionId or to find sessions left open; don't use it to see the tabs inside one session (list_pages) or saved logins (list_browser_states). activeUrl is null for a session with no tabs. The list is empty if none are open.",
+            "List every open browser session on the shared Chrome, sorted by sessionId, including ones opened by other agents; it takes no arguments. Use it to recover a lost sessionId or to find sessions left open; don't use it to see the tabs inside one session (list_pages) or saved logins (list_browser_states). Each comes with its `name` if it was opened under one, and `createdAt` and `lastUsedAt` (RFC 3339): a session no tool has used for a while is closed by the idle reaper, so an old `lastUsedAt` marks one about to go. activeUrl is null for a session with no tabs. The list is empty if none are open.",
             empty_obj_schema(),
             read_only(),
         ),
@@ -6922,6 +7138,11 @@ fn tool_defs() -> Vec<Tool> {
                 &[
                     session_id,
                     (
+                        "waitFor",
+                        &wait_after_t,
+                        "What to wait for once the action is done, instead of a fixed pause: { text }, { selector, state }, { networkIdle: true }, or several, e.g. { text: \"Added to cart\" } or { selector: \".spinner\", state: \"hidden\" }. A wait that runs out is reported in the result, not an error, since the action already happened.",
+                    ),
+                    (
                         "selector",
                         &str_t,
                         "CSS selector of the element to click; the first match is used. Or describe the element in plain words — `jev:<goal>` (e.g. `jev: the login button`) goes straight to the Jev decision model, and when TYPESAFE_API_KEY is set a selector that matches nothing as CSS is retried as such a description.",
@@ -6952,6 +7173,11 @@ fn tool_defs() -> Vec<Tool> {
             object_schema(
                 &[
                     session_id,
+                    (
+                        "waitFor",
+                        &wait_after_t,
+                        "What to wait for once the action is done, instead of a fixed pause: { text }, { selector, state }, { networkIdle: true }, or several, e.g. { text: \"Added to cart\" } or { selector: \".spinner\", state: \"hidden\" }. A wait that runs out is reported in the result, not an error, since the action already happened.",
+                    ),
                     (
                         "selector",
                         &str_t,
@@ -7142,6 +7368,11 @@ fn tool_defs() -> Vec<Tool> {
                 &[
                     session_id,
                     (
+                        "waitFor",
+                        &wait_after_t,
+                        "What to wait for once the action is done, instead of a fixed pause: { text }, { selector, state }, { networkIdle: true }, or several, e.g. { text: \"Added to cart\" } or { selector: \".spinner\", state: \"hidden\" }. A wait that runs out is reported in the result, not an error, since the action already happened.",
+                    ),
+                    (
                         "key",
                         &str_t,
                         "Key name in the US layout (Enter, Tab, Escape, Backspace, ArrowDown, Space…), one character, or a combination such as Shift+Tab or Control+a.",
@@ -7225,6 +7456,14 @@ fn tool_defs() -> Vec<Tool> {
                 &[
                     session_id,
                     ("selector", &str_t, "CSS selector to wait for."),
+                    (
+                        "state",
+                        &obj(&[
+                            ("type", Value::String("string".into())),
+                            ("enum", json!(["attached", "visible", "hidden"])),
+                        ]),
+                        "With `selector`: `attached` (default) waits for a match, `visible` for one that shows, `hidden` until none shows (a spinner or dialog gone).",
+                    ),
                     (
                         "text",
                         &str_t,

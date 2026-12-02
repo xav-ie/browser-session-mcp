@@ -40,6 +40,15 @@ pub struct SessionInfo {
     pub page_count: usize,
     #[serde(rename = "activeUrl")]
     pub active_url: Option<String>,
+    /// The name it was opened under, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// When it opened, and when a tool last used it (RFC 3339). Idle
+    /// sessions are closed by the reaper, unused since `lastUsedAt`.
+    #[serde(rename = "createdAt", skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(rename = "lastUsedAt", skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -273,6 +282,9 @@ impl SessionManager {
             session_id,
             page_count: 1,
             active_url: Some("about:blank".to_string()),
+            name: None,
+            created_at: None,
+            last_used_at: None,
         })
     }
 
@@ -342,13 +354,33 @@ impl SessionManager {
         let mut out = Vec::new();
         for (session_id, pages) in by_ctx {
             let active_url = pages.last().map(|p| p.url.clone());
+            let rec = self.state.get(&session_id).await;
             out.push(SessionInfo {
-                session_id,
                 page_count: pages.len(),
                 active_url,
+                name: rec.as_ref().and_then(|r| r.name.clone()),
+                created_at: rec.as_ref().and_then(|r| r.created_at.clone()),
+                last_used_at: rec.map(|r| r.last_used_at).filter(|t| !t.is_empty()),
+                session_id,
             });
         }
         Ok(out)
+    }
+
+    /// Why a session isn't in Chrome, as far as this server can tell.
+    async fn gone(&self, session_id: &str) -> String {
+        let again = "list_browser_sessions shows the open ones; open_browser_session starts a new one, and one opened with the same `name` gets the login saved under it back";
+        if let Some(at) = crate::state::reaped_at(session_id).await {
+            return format!(
+                "Session {session_id} was closed at {at} by the idle reaper, which closes sessions no tool has used for a while (its MAX_IDLE_HOURS); its tabs are gone. {again}."
+            );
+        }
+        if self.state.get(session_id).await.is_some() {
+            return format!(
+                "Session {session_id} is gone from Chrome (Chrome restarted, or it was closed outside this server); its tabs and any login in it are lost. {again}."
+            );
+        }
+        format!("Session not found: {session_id}. It was closed, or the id is wrong. {again}.")
     }
 
     pub async fn context_id_for(&self, session_id: &str) -> Result<BrowserContextId> {
@@ -366,7 +398,7 @@ impl SessionManager {
             // Target.getBrowserContexts to be sure before erroring out.
             let contexts = self.list_context_ids().await?;
             if !contexts.iter().any(|c| c.inner() == session_id) {
-                bail!("Session not found: {session_id}. Call open_browser_session first.");
+                bail!("{}", self.gone(session_id).await);
             }
         }
         self.state.touch(session_id).await;

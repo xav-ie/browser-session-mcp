@@ -30,10 +30,44 @@ pub fn sessions_dir() -> PathBuf {
     crate::state_dir().join("sessions")
 }
 
+/// The reaper's list of the sessions it closed, one `id time` line each, so
+/// a call on one can say what happened to it. Kept to the last
+/// [`REAPED_KEPT`] lines.
+pub fn reaped_path() -> PathBuf {
+    crate::state_dir().join("reaped.log")
+}
+
+const REAPED_KEPT: usize = 500;
+
+/// Note that the reaper closed `session_id` just now.
+pub async fn record_reaped(session_id: &str) -> Result<()> {
+    let path = reaped_path();
+    let old = tokio::fs::read_to_string(&path).await.unwrap_or_default();
+    let mut lines: Vec<&str> = old.lines().collect();
+    let line = format!("{session_id} {}", now_rfc3339());
+    lines.push(&line);
+    let keep = lines.len().saturating_sub(REAPED_KEPT);
+    tokio::fs::write(&path, lines[keep..].join("\n") + "\n").await?;
+    Ok(())
+}
+
+/// When the reaper closed `session_id`, if it did.
+pub async fn reaped_at(session_id: &str) -> Option<String> {
+    let log = tokio::fs::read_to_string(reaped_path()).await.ok()?;
+    log.lines()
+        .rev()
+        .find_map(|l| l.strip_prefix(session_id)?.strip_prefix(' '))
+        .map(str::to_string)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionRecord {
     #[serde(rename = "lastUsedAt")]
     pub last_used_at: String,
+    /// When the session opened (absent on sessions recorded before this
+    /// was kept).
+    #[serde(rename = "createdAt", default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
     #[serde(rename = "userAgent", default, skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
     #[serde(
@@ -122,9 +156,13 @@ impl StateStore {
     async fn update(&self, session_id: &str, f: impl FnOnce(&mut SessionRecord)) {
         let mut guard = self.inner.lock().await;
         if !guard.cache.contains_key(session_id) {
+            // A session with no record yet is one opening now.
             let rec = read_session(&self.dir, session_id)
                 .await
-                .unwrap_or_default();
+                .unwrap_or_else(|| SessionRecord {
+                    created_at: Some(now_rfc3339()),
+                    ..Default::default()
+                });
             guard.cache.insert(session_id.to_string(), rec);
         }
         if let Some(rec) = guard.cache.get_mut(session_id) {
@@ -137,7 +175,8 @@ impl StateStore {
         self.notify.notify_one();
     }
 
-    async fn get(&self, session_id: &str) -> Option<SessionRecord> {
+    /// The session's record, as this process last saw it or from disk.
+    pub(crate) async fn get(&self, session_id: &str) -> Option<SessionRecord> {
         if let Some(rec) = self.inner.lock().await.cache.get(session_id) {
             return Some(rec.clone());
         }

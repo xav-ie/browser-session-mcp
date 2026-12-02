@@ -1,0 +1,16 @@
+<!doctype html>
+<title>Later</title>
+<!-- A save button whose result shows a moment later, after a spinner, as a
+     page that calls its API on click does. -->
+<button id="save">Save</button>
+<div id="spinner" hidden>Saving…</div>
+<p id="status"></p>
+<script>
+  document.getElementById("save").addEventListener("click", () => {
+    document.getElementById("spinner").hidden = false;
+    setTimeout(() => {
+      document.getElementById("spinner").hidden = true;
+      document.getElementById("status").textContent = "Saved";
+    }, 800);
+  });
+</script>
