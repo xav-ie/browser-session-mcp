@@ -103,6 +103,8 @@ pub struct SessionManager {
     /// Dialogs answered on each session's tabs since the last action read
     /// them, by session.
     dialogs: Arc<std::sync::Mutex<HashMap<String, Vec<String>>>>,
+    /// Files the sessions' pages download, as this connection hears of them.
+    downloads: Arc<crate::downloads::Downloads>,
 }
 
 impl SessionManager {
@@ -113,7 +115,24 @@ impl SessionManager {
             tabs: Arc::new(Mutex::new(TabRegistry::default())),
             guarded: Arc::new(Mutex::new(HashMap::new())),
             dialogs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            downloads: Arc::default(),
         }
+    }
+
+    pub fn downloads(&self) -> &crate::downloads::Downloads {
+        &self.downloads
+    }
+
+    /// The session's tabs' target ids, which are their main frames' ids: what
+    /// a download names as where it started.
+    pub async fn tab_ids(&self, session_id: &str) -> std::collections::HashSet<String> {
+        self.tabs
+            .lock()
+            .await
+            .order
+            .get(session_id)
+            .map(|ids| ids.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Reconcile our stable tab order for a session against Chrome's live page
@@ -637,6 +656,11 @@ impl SessionManager {
     /// process, answers to the page's own dialogs and no passkey prompts.
     async fn prepare(&self, session_id: &str, page: &Page) -> Result<()> {
         self.ensure_viewport(session_id, page).await?;
+        // Every call, not once: see crate::downloads on which connection
+        // hears a context's downloads.
+        if let Err(err) = self.downloads.ensure(&self.browser, session_id).await {
+            tracing::warn!(session_id, error = %err, "couldn't set where downloads go");
+        }
         let target = page.target_id().inner().to_string();
         let mut guarded = self.guarded.lock().await;
         if guarded.get(&target).is_some_and(|t| !t.is_finished()) {

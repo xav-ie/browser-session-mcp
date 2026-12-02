@@ -58,6 +58,7 @@ pub mod child_capture;
 pub mod chrome;
 pub mod chrome_ctx;
 pub mod devices;
+pub mod downloads;
 pub mod emulation;
 pub mod frames;
 pub mod guest;
