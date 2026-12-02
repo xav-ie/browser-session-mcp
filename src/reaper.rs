@@ -94,8 +94,8 @@ pub async fn run() -> Result<()> {
         // tool: the next open under the name gets it back.
         if let Some(name) = sessions.get(session_id).and_then(|r| r.name.clone()) {
             match save_login(&browser, &saved_states, session_id, &name).await {
-                Ok(n) => println!("Saved {n} cookies of {session_id} as \"{name}\""),
-                Err(err) => eprintln!("Failed to save the login of {session_id}: {err:#}"),
+                Ok(n) => println!("Saved {n} cookies as \"{name}\""),
+                Err(err) => eprintln!("Failed to save the login \"{name}\": {err:#}"),
             }
         }
         match browser
@@ -107,7 +107,7 @@ pub async fn run() -> Result<()> {
                 let _ = remove_session(&sessions_dir, session_id).await;
                 let _ = writer.close_session(session_id).await;
                 if let Err(err) = record_reaped(session_id).await {
-                    eprintln!("Failed to note {session_id} as reaped: {err:#}");
+                    eprintln!("Failed to note a reaped session: {err:#}");
                 }
                 reaped += 1;
                 println!("Reaped {session_id}");
