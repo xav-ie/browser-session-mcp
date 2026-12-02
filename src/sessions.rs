@@ -536,7 +536,13 @@ impl SessionManager {
         }
         self.prepare(session_id, &page).await?;
         if let Some(url) = url {
-            page.goto(url).await.context("Page.navigate")?;
+            crate::navigation::load(
+                &page,
+                crate::navigation::Target::Url(url),
+                crate::navigation::Until::Load,
+                std::time::Duration::from_secs(30),
+            )
+            .await?;
         }
         // A freshly opened tab becomes the active one (matches prior behavior).
         self.set_active(session_id, &page.target_id().inner().to_string())

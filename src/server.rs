@@ -12,7 +12,7 @@ use chromiumoxide::cdp::browser_protocol::{
     network::CookieParam,
     page::{
         CaptureScreenshotFormat, CreateIsolatedWorldParams, EventJavascriptDialogOpening,
-        HandleJavaScriptDialogParams, NavigateParams,
+        HandleJavaScriptDialogParams,
     },
     storage::{GetCookiesParams, SetCookiesParams},
 };
@@ -39,6 +39,7 @@ use crate::emulation::{InitScript, NetworkConditions};
 use crate::humanize::Rect;
 use crate::jev;
 use crate::logs::{self, LogKind, ReadOpts, SessionLogEntry};
+use crate::navigation;
 use crate::profiler;
 use crate::saved_states::{SavedStateStore, StateSummary};
 use crate::session_settings::SettingsPatch;
@@ -424,21 +425,30 @@ impl BrowserSessionServer {
     async fn navigate(&self, args: JsonObject) -> Result<Structured<NavigateOut>> {
         let sessions = self.ctx.sessions().await?;
         let session_id = required_str(&args, "sessionId")?.to_string();
-        let url = required_str(&args, "url")?.to_string();
-        let timeout_ms = optional_u64(&args, "timeout");
+        let reload = optional_bool(&args, "reload").unwrap_or(false);
+        let url = match optional_str(&args, "url") {
+            Some(u) => u.to_string(),
+            None if reload => String::new(),
+            None => bail!("`url` is required (or `reload: true` to load the current page again)"),
+        };
+        let timeout_ms = optional_u64(&args, "timeout").unwrap_or(NAVIGATE_TIMEOUT_MS);
         let page = sessions.active_page(&session_id).await?;
-        let nav = NavigateParams::builder()
-            .url(url.clone())
-            .build()
-            .map_err(|e| anyhow!("NavigateParams: {e}"))?;
-        // chromiumoxide's goto already resolves after the load event; no
-        // separate wait_for_navigation needed.
         let until = optional_str(&args, "waitUntil")
             .unwrap_or("load")
             .to_string();
-        if !matches!(until.as_str(), "load" | "networkidle") {
-            bail!("unknown waitUntil `{until}` (use load or networkidle)");
-        }
+        let event = match until.as_str() {
+            "domcontentloaded" => navigation::Until::DomContentLoaded,
+            "load" | "networkidle" => navigation::Until::Load,
+            _ => bail!("unknown waitUntil `{until}` (use domcontentloaded, load or networkidle)"),
+        };
+        // The same URL again means "load it again", as it does without a
+        // fragment; with one, Chrome would only scroll to it.
+        let before = page.url().await.ok().flatten();
+        let target = if reload || before.as_deref() == Some(url.as_str()) {
+            navigation::Target::Reload
+        } else {
+            navigation::Target::Url(&url)
+        };
         // Watched from before the navigation, so requests the page starts
         // while loading are counted.
         let inflight = if until == "networkidle" {
@@ -446,21 +456,35 @@ impl BrowserSessionServer {
         } else {
             None
         };
-        let goto_fut = page.goto(nav);
-        if let Some(ms) = timeout_ms {
-            tokio::time::timeout(Duration::from_millis(ms), goto_fut)
-                .await
-                .map_err(|_| anyhow!("navigation timed out after {ms}ms"))?
-                .context("Page.navigate")?;
-        } else {
-            goto_fut.await.context("Page.navigate")?;
+        // The session outlives a failed load, and saying so keeps a script
+        // that opened it in the same call from losing it.
+        let loaded =
+            match navigation::load(&page, target, event, Duration::from_millis(timeout_ms)).await {
+                Ok(l) => l,
+                Err(e) => {
+                    let now = page.url().await.ok().flatten();
+                    bail!(
+                        "{e:#} (session {session_id} is still open, on {})",
+                        now.as_deref().unwrap_or("about:blank")
+                    );
+                }
+            };
+        let mut note = String::new();
+        if loaded.same_document {
+            note.push_str(
+                " Only the #fragment changed, so the page wasn't loaded again; pass reload: true for a fresh load.",
+            );
+        }
+        if loaded.still_loading {
+            note.push_str(&format!(
+                " It was showing but still loading after {timeout_ms}ms (a slow image or script); its content may be partial."
+            ));
         }
         // After the load event, a page that renders itself can still be
         // blank: optionally wait for its requests to go quiet, or for text.
         let settle_ms = optional_u64(&args, "settleTimeout")
             .unwrap_or(10_000)
             .min(MAX_PAUSE_MS);
-        let mut note = String::new();
         if let Some(inflight) = &inflight {
             if !inflight.idle(settle_ms).await {
                 note = format!(
@@ -487,13 +511,27 @@ impl BrowserSessionServer {
                 format!("the page loaded, but \"{text}\" didn't appear within {settle_ms}ms")
             })?;
         }
-        let resolved_url = page.url().await?.unwrap_or(url);
+        // A page mid-redirect has no document to read; it reports nothing.
+        let report = iso_eval_top(&page, navigation::REPORT_FN)
+            .await
+            .map(|v| navigation::Report::from_value(&v))
+            .unwrap_or_default();
+        let resolved_url = match report.url.clone() {
+            Some(u) => u,
+            None => page.url().await?.unwrap_or(url),
+        };
         for d in sessions.take_dialogs(&session_id) {
             note.push_str(&format!(" The page asked ({d}) and it was accepted."));
         }
         Ok(ok_text_struct(
-            format!("Navigated to {resolved_url}{note}"),
-            NavigateOut { url: resolved_url },
+            format!("Navigated to {resolved_url}{}{note}", report.describe()),
+            NavigateOut {
+                url: resolved_url,
+                title: report.title,
+                status: report.status,
+                blocked: report.blocked,
+                still_loading: loaded.still_loading,
+            },
         ))
     }
 
@@ -1042,10 +1080,20 @@ impl BrowserSessionServer {
             text.push_str("\n\n");
         }
         let text = text.trim_end().to_string();
-        let summary = if !r.filtered {
+        let summary = if r.page_chars == 0 {
+            "The page has no visible text (still loading, a blank page, or content drawn in a canvas or a cross-origin frame); take_screenshot shows what is there.".to_string()
+        } else if !r.filtered {
             format!(
                 "The page is short ({} characters), so here it is whole.",
                 r.page_chars
+            )
+        } else if r.closest {
+            format!(
+                "Nothing among the page's {} passages ({} characters) clearly answers the question (the best rated {:.2}), so here are the closest {}. The answer may be elsewhere: behind a tab, an accordion or a \"show more\" control, or on another page.",
+                r.total,
+                r.page_chars,
+                r.passages.iter().map(|p| p.relevance).fold(0.0, f64::max),
+                r.passages.len()
             )
         } else if r.passages.is_empty() {
             format!(
@@ -1075,6 +1123,8 @@ impl BrowserSessionServer {
                 passages: r.total,
                 kept: r.passages.len(),
                 filtered: r.filtered,
+                closest: r.closest,
+                note: summary,
             },
         ))
     }
@@ -1767,21 +1817,20 @@ impl BrowserSessionServer {
             .min(MAX_PAUSE_MS);
         // A fresh load, watched from its start so its requests are counted.
         let inflight = InFlight::watch(&page).await?;
-        let load = async {
-            match optional_str(&args, "url") {
-                Some(url) => {
-                    let nav = NavigateParams::builder()
-                        .url(url.to_string())
-                        .build()
-                        .map_err(|e| anyhow!("NavigateParams: {e}"))?;
-                    page.goto(nav).await.context("Page.navigate").map(|_| ())
-                }
-                None => page.reload().await.context("Page.reload").map(|_| ()),
-            }
+        let target = match optional_str(&args, "url") {
+            Some(url) => navigation::Target::Url(url),
+            None => navigation::Target::Reload,
         };
-        tokio::time::timeout(Duration::from_millis(timeout), load)
-            .await
-            .map_err(|_| anyhow!("the page didn't finish loading within {timeout}ms"))??;
+        let loaded = navigation::load(
+            &page,
+            target,
+            navigation::Until::Load,
+            Duration::from_millis(timeout),
+        )
+        .await?;
+        if loaded.still_loading {
+            bail!("the page didn't finish loading within {timeout}ms");
+        }
         inflight.idle(timeout).await;
         drop(inflight);
         let v = iso_eval_function(&page, crate::measure::COLLECT_JS).await?;
@@ -2599,9 +2648,23 @@ struct PagesOut {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 struct NavigateOut {
     /// The page's URL after any redirects.
     url: String,
+    /// The page's title.
+    title: String,
+    /// The HTTP status of the page's document, when Chrome knows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+    /// "challenge" when the page is a bot check (Cloudflare, DataDome, an
+    /// access-denied wall) instead of the site's content; "login" when it
+    /// shows a sign-in form.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocked: Option<String>,
+    /// The page showed but hadn't finished loading within `timeout`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    still_loading: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -2685,6 +2748,12 @@ struct ReadOut {
     kept: usize,
     /// False when the page was short enough to return whole, without Jev.
     filtered: bool,
+    /// True when no passage clearly answered the question, so `text` holds
+    /// the closest few instead.
+    closest: bool,
+    /// What was returned and why, in a sentence: the page returned whole,
+    /// how much was kept, or why nothing was.
+    note: String,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -6235,12 +6304,13 @@ async fn wait_for_selector(page: &Page, selector: &str, timeout_ms: u64) -> Resu
     }
 }
 
-/// Requests a tab has in flight, counted from Chrome's network events from
+/// Requests a tab has in flight, tracked from Chrome's network events from
 /// when it was made: resource timing only lists a request once it finishes,
 /// so it can't tell a page waiting on a slow call from one that's done.
 struct InFlight {
-    count: Arc<std::sync::atomic::AtomicI64>,
-    last_change: Arc<std::sync::Mutex<tokio::time::Instant>>,
+    /// Each open request's start, by request id.
+    open: Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>>,
+    last_start: Arc<std::sync::Mutex<tokio::time::Instant>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -6252,55 +6322,61 @@ impl InFlight {
         page.execute(EnableParams::default())
             .await
             .context("Network.enable")?;
-        let count = Arc::new(std::sync::atomic::AtomicI64::new(0));
-        let last_change = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
-        let bump = |count: Arc<std::sync::atomic::AtomicI64>,
-                    last: Arc<std::sync::Mutex<tokio::time::Instant>>,
-                    by: i64| {
-            move || {
-                count.fetch_add(by, std::sync::atomic::Ordering::SeqCst);
-                *last.lock().expect("unpoisoned") = tokio::time::Instant::now();
-            }
-        };
+        let open: Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>> =
+            Default::default();
+        let last_start = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
         let mut tasks = Vec::new();
         let mut sent = page.event_listener::<EventRequestWillBeSent>().await?;
-        let on = bump(count.clone(), last_change.clone(), 1);
+        let (o, l) = (open.clone(), last_start.clone());
         tasks.push(tokio::spawn(async move {
-            while sent.next().await.is_some() {
-                on();
+            while let Some(ev) = sent.next().await {
+                let now = tokio::time::Instant::now();
+                // A redirect reuses its request's id; its start stands.
+                o.lock()
+                    .expect("unpoisoned")
+                    .entry(ev.request_id.inner().clone())
+                    .or_insert(now);
+                *l.lock().expect("unpoisoned") = now;
             }
         }));
         let mut done = page.event_listener::<EventLoadingFinished>().await?;
-        let on = bump(count.clone(), last_change.clone(), -1);
+        let o = open.clone();
         tasks.push(tokio::spawn(async move {
-            while done.next().await.is_some() {
-                on();
+            while let Some(ev) = done.next().await {
+                o.lock().expect("unpoisoned").remove(ev.request_id.inner());
             }
         }));
         let mut failed = page.event_listener::<EventLoadingFailed>().await?;
-        let on = bump(count.clone(), last_change.clone(), -1);
+        let o = open.clone();
         tasks.push(tokio::spawn(async move {
-            while failed.next().await.is_some() {
-                on();
+            while let Some(ev) = failed.next().await {
+                o.lock().expect("unpoisoned").remove(ev.request_id.inner());
             }
         }));
         Ok(Self {
-            count,
-            last_change,
+            open,
+            last_start,
             tasks,
         })
     }
 
-    /// Wait until nothing has been in flight for [`NETWORK_QUIET_MS`], up to
-    /// `timeout_ms`. False if it never went quiet.
+    /// Wait until no request has started for [`NETWORK_QUIET_MS`] and none
+    /// younger than [`LONG_REQUEST_MS`] is still open, up to `timeout_ms`.
+    /// Older ones are long polls, streams or trackers that never answer,
+    /// which would otherwise hold every wait to its end. False if it never
+    /// went quiet.
     async fn idle(&self, timeout_ms: u64) -> bool {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             let now = tokio::time::Instant::now();
-            let quiet = now - *self.last_change.lock().expect("unpoisoned");
-            if self.count.load(std::sync::atomic::Ordering::SeqCst) <= 0
-                && quiet >= Duration::from_millis(NETWORK_QUIET_MS)
-            {
+            let quiet = now - *self.last_start.lock().expect("unpoisoned");
+            let busy = self
+                .open
+                .lock()
+                .expect("unpoisoned")
+                .values()
+                .any(|&t| now - t < Duration::from_millis(LONG_REQUEST_MS));
+            if !busy && quiet >= Duration::from_millis(NETWORK_QUIET_MS) {
                 return true;
             }
             if now >= deadline {
@@ -6318,6 +6394,14 @@ impl Drop for InFlight {
         }
     }
 }
+
+/// A request open this long no longer counts against the network going
+/// quiet.
+const LONG_REQUEST_MS: u64 = 5_000;
+
+/// `navigate`'s default limit on loading a page, leaving a host's per-call
+/// limit (60 s on Executor) room for several navigations and their waits.
+const NAVIGATE_TIMEOUT_MS: u64 = 15_000;
 
 /// How long without a new request counts as the network gone quiet.
 const NETWORK_QUIET_MS: u64 = 500;
@@ -6551,23 +6635,32 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "navigate",
-            "Load a URL in the session's active tab and return once the page's load event fires, or with `waitUntil: networkidle` once its requests go quiet, or once `text` shows. Use new_page instead to keep the current page and load the URL in a new tab. If every tab was closed, a new one is opened. `url` must be absolute (https://, http://, data:, about:); `timeout` bounds only the wait for the load event. The returned url is the final one after any redirects. Fails with Chrome's net error (e.g. net::ERR_NAME_NOT_RESOLVED) if the page can't load, or if `timeout` passes first, in which case the page may still be loading.",
+            "Load a URL in the session's active tab (or, with `reload`, the current page again) and return once the page's load event fires, or with `waitUntil: networkidle` once its requests go quiet, or once `text` shows. Use new_page instead to keep the current page and load the URL in a new tab. If every tab was closed, a new one is opened. `url` must be absolute (https://, http://, data:, about:); the same URL as the current one loads it again, and one that differs only in its #fragment changes the fragment without loading. Returns the final url after any redirects, the page's `title`, the HTTP `status` of its document, `blocked` (\"challenge\" for a bot check or access-denied wall, \"login\" for a sign-in form) so a separate look at the page isn't needed, and `stillLoading` when the page showed but hadn't finished within `timeout` (not an error: its content is there, a slow image or script held the load event). Fails with Chrome's net error (e.g. net::ERR_NAME_NOT_RESOLVED) if the page can't load, or if the site doesn't answer within `timeout`; the session stays open either way. Inside the browser's container, localhost is the container itself.",
             object_schema(
                 &[
                     session_id,
-                    ("url", &url_t, "Absolute URL to load, including the scheme."),
+                    (
+                        "url",
+                        &url_t,
+                        "Absolute URL to load, including the scheme. Leave out with `reload`.",
+                    ),
+                    (
+                        "reload",
+                        &bool_t,
+                        "Load the current page again instead of a URL, as the browser's reload button does. Default false.",
+                    ),
                     (
                         "timeout",
                         &pos_int_t,
-                        "Milliseconds to wait for the load event before failing. Default: no limit.",
+                        "Milliseconds to wait for the page, from the request to `waitUntil`'s event. A site that hasn't answered by then fails; a page that is showing but still loading returns with `stillLoading`. Default 15000.",
                     ),
                     (
                         "waitUntil",
                         &obj(&[
                             ("type", Value::String("string".into())),
-                            ("enum", json!(["load", "networkidle"])),
+                            ("enum", json!(["domcontentloaded", "load", "networkidle"])),
                         ]),
-                        "`load` (default) returns at the load event; `networkidle` also waits until no new request has started for 500ms, for pages that render themselves after loading.",
+                        "`load` (default) returns at the load event; `domcontentloaded` as soon as the HTML is parsed, without waiting for images, for a quick look at pages with slow ads or trackers; `networkidle` also waits after the load event until no new request has started for 500ms (requests open over 5 s, like long polls, don't count), for pages that render themselves after loading.",
                     ),
                     (
                         "text",
@@ -6580,7 +6673,7 @@ fn tool_defs() -> Vec<Tool> {
                         "Milliseconds to wait for `waitUntil: networkidle` or `text` after the load event, at most 25000. Default 10000.",
                     ),
                 ],
-                &["sessionId", "url"],
+                &["sessionId"],
             ),
             writes(false, true),
         ),
@@ -6696,14 +6789,14 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "read",
-            "Read only the parts of the session's active tab that help answer a question, instead of the whole page: the page's visible text (an open dialog's, when one is showing) is split into passages of about 600 characters under their headings, the Jev decision model rates each one's relevance in parallel requests, and the relevant ones come back in page order under `## heading` lines, up to `maxChars`. A long article shrinks to the few sections that matter, saving the agent's context; a page under 8,000 characters comes back whole without asking Jev. Use take_snapshot for the page's structure and controls, and read for its content. Needs TYPESAFE_API_KEY; any Jev problem is an error. It reads the page without changing it.",
+            "Read only the parts of the session's active tab that help answer a question, instead of the whole page: the page's visible text (an open dialog's, when one is showing) is split into passages of about 600 characters under their headings, the Jev decision model rates each one's relevance in parallel requests, and the relevant ones come back in page order under `## heading` lines, up to `maxChars` (a passage that doesn't fit whole is cut). When none looks relevant, the closest three come back with `closest: true`, so the result is never empty on a page with text; `note` says in a sentence what was returned and why. A long article shrinks to the few sections that matter, saving the agent's context; a page under 8,000 characters comes back whole without asking Jev. Use take_snapshot for the page's structure and controls, and read for its content. Needs TYPESAFE_API_KEY; any Jev problem is an error. It reads the page without changing it.",
             object_schema(
                 &[
                     session_id,
                     (
                         "question",
                         &str_t,
-                        "What you want to know from the page, e.g. \"When and why did Japan surrender?\" or \"the refund policy\".",
+                        "What you want to know from the page, as a question or a topic, e.g. \"When and why did Japan surrender?\" or \"the refund policy\". A question rates passages better than a list of keywords.",
                     ),
                     (
                         "maxChars",

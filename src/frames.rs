@@ -135,6 +135,15 @@ async fn conn() -> Result<Arc<Conn>> {
 
 /// One CDP command on this module's connection, on `session` or the browser.
 async fn call(method: &str, params: Value, session: Option<&str>) -> Result<Value> {
+    call_within(method, params, session, CALL_TIMEOUT).await
+}
+
+async fn call_within(
+    method: &str,
+    params: Value,
+    session: Option<&str>,
+    timeout: Duration,
+) -> Result<Value> {
     let c = conn().await?;
     let id = c.next.fetch_add(1, Ordering::SeqCst) + 1;
     let (tx, rx) = oneshot::channel();
@@ -147,7 +156,7 @@ async fn call(method: &str, params: Value, session: Option<&str>) -> Result<Valu
         c.pending.lock().expect("pending lock").remove(&id);
         return Err(anyhow!("the frames connection closed"));
     }
-    let v = match tokio::time::timeout(CALL_TIMEOUT, rx).await {
+    let v = match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(v)) => v,
         Ok(Err(_)) => return Err(anyhow!("the frames connection closed")),
         Err(_) => {
@@ -191,18 +200,42 @@ async fn session(target: &str) -> Result<String> {
 /// A command on `target`'s session, attaching again once if Chrome forgot
 /// the session (the target navigated to another process, say).
 async fn on_target(target: &str, method: &str, params: Value) -> Result<Value> {
+    on_target_within(target, method, params, CALL_TIMEOUT).await
+}
+
+async fn on_target_within(
+    target: &str,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value> {
     let s = session(target).await?;
-    match call(method, params.clone(), Some(&s)).await {
+    match call_within(method, params.clone(), Some(&s), timeout).await {
         Err(e)
             if e.downcast_ref::<ProtocolError>()
                 .is_some_and(|p| p.0.contains("ession")) =>
         {
             SESSIONS.lock().expect("sessions lock").remove(target);
             let s = session(target).await?;
-            call(method, params, Some(&s)).await
+            call_within(method, params, Some(&s), timeout).await
         }
         other => other,
     }
+}
+
+/// A command on the tab's own target, answered within `timeout`. For
+/// `Page.navigate` and `Page.reload`, which chromiumoxide routes through a
+/// navigation tracker of its own: that tracker misses a same-document
+/// navigation's end (it never handles `Page.frameStoppedLoading`), and one
+/// left waiting holds every later navigation in the tab until its 30 s
+/// deadline. See [`crate::navigation`].
+pub async fn page_command(
+    page: &Page,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value> {
+    on_target_within(page.target_id().as_ref(), method, params, timeout).await
 }
 
 /// One `Runtime.callFunctionOn`; the inner result is the JS outcome.

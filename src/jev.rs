@@ -2069,16 +2069,38 @@ pub struct ReadResult {
     pub passages: Vec<ReadPassage>,
     /// Whether Jev filtered the page (false: short enough to return whole).
     pub filtered: bool,
+    /// No passage looked relevant at even odds, so these are the closest
+    /// few instead.
+    pub closest: bool,
 }
+
+/// How many passages `read` returns when none looked relevant at even odds:
+/// the closest ones, so an agent sees what the page holds instead of "".
+const READ_CLOSEST: usize = 3;
+
+/// The fewest characters worth returning of a passage cut to fit.
+const READ_MIN_CUT: usize = 200;
+
+/// How long `read` waits for a page that has no visible text yet (still
+/// rendering, or between a redirect and its next page).
+const READ_TEXT_WAIT: Duration = Duration::from_secs(5);
 
 /// Return only the parts of the page that help answer `question`: one Noul
 /// per passage, in parallel requests, keeping those Jev rates at even odds
 /// or better, most relevant first if they don't all fit in `max_chars`,
 /// then back in page order. A short page comes back whole.
 pub async fn read(page: &Page, question: &str, max_chars: usize) -> Result<ReadResult> {
-    let v = iso_eval_function(page, READ_SPLIT_FN)
-        .await
-        .context("reading the page")?;
+    let started = std::time::Instant::now();
+    let v = loop {
+        let v = iso_eval_function(page, READ_SPLIT_FN)
+            .await
+            .context("reading the page")?;
+        let empty = v.get("chars").and_then(|v| v.as_u64()).unwrap_or(0) == 0;
+        if !empty || started.elapsed() >= READ_TEXT_WAIT {
+            break v;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
     let url = v
         .get("url")
         .and_then(|v| v.as_str())
@@ -2124,6 +2146,7 @@ pub async fn read(page: &Page, question: &str, max_chars: usize) -> Result<ReadR
             total,
             passages,
             filtered: false,
+            closest: false,
         });
     }
     let cfg = config()?;
@@ -2174,25 +2197,27 @@ pub async fn read(page: &Page, question: &str, max_chars: usize) -> Result<ReadR
         .await?
         .into_iter()
         .flatten()
-        .filter(|(_, p)| *p >= 0.5)
         .collect();
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let (scored, closest) = pick_relevant(scored);
     let mut budget = max_chars;
-    let mut kept: Vec<(usize, f64)> = Vec::new();
+    let mut kept: Vec<(usize, f64, String)> = Vec::new();
     for (i, p) in scored {
-        let len = all[i].0.len() + all[i].1.len();
-        if len > budget {
-            continue;
+        let (h, t) = &all[i];
+        let room = budget.saturating_sub(h.len());
+        if room < READ_MIN_CUT.min(t.len()) {
+            break;
         }
-        budget -= len;
-        kept.push((i, p));
+        let text = cut_to(t, room);
+        budget -= h.len() + text.len();
+        kept.push((i, p, text));
     }
-    kept.sort_by_key(|(i, _)| *i);
+    kept.sort_by_key(|(i, _, _)| *i);
     let passages = kept
         .into_iter()
-        .map(|(i, relevance)| ReadPassage {
+        .map(|(i, relevance, text)| ReadPassage {
             heading: all[i].0.clone(),
-            text: all[i].1.clone(),
+            text,
             relevance,
         })
         .collect();
@@ -2203,7 +2228,38 @@ pub async fn read(page: &Page, question: &str, max_chars: usize) -> Result<ReadR
         total,
         passages,
         filtered: true,
+        closest,
     })
+}
+
+/// The passages (most relevant first) Jev rated at even odds or better, or
+/// when there are none the closest [`READ_CLOSEST`], flagged as such.
+fn pick_relevant(sorted: Vec<(usize, f64)>) -> (Vec<(usize, f64)>, bool) {
+    let relevant: Vec<_> = sorted.iter().copied().filter(|(_, p)| *p >= 0.5).collect();
+    if relevant.is_empty() && !sorted.is_empty() {
+        (sorted.into_iter().take(READ_CLOSEST).collect(), true)
+    } else {
+        (relevant, false)
+    }
+}
+
+/// `text` cut at a line or word break to at most `max` bytes, with "…" when
+/// cut.
+fn cut_to(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max.saturating_sub(3);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = &text[..end];
+    let at = head
+        .rfind('\n')
+        .or_else(|| head.rfind(' '))
+        .filter(|&i| i > end / 2)
+        .unwrap_or(end);
+    format!("{}…", text[..at].trim_end())
 }
 
 /// Whether an extracted element description names a field the agent can type
@@ -2421,6 +2477,29 @@ fn parse_extraction(v: &Value, stamp: &str) -> Result<PageInfo> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn read_keeps_the_closest_when_nothing_is_relevant() {
+        use super::pick_relevant;
+        let (kept, closest) = pick_relevant(vec![(4, 0.9), (1, 0.6), (2, 0.3)]);
+        assert_eq!(kept, vec![(4, 0.9), (1, 0.6)]);
+        assert!(!closest);
+        let (kept, closest) = pick_relevant(vec![(3, 0.4), (0, 0.2), (5, 0.1), (1, 0.05)]);
+        assert_eq!(kept, vec![(3, 0.4), (0, 0.2), (5, 0.1)]);
+        assert!(closest);
+        assert_eq!(pick_relevant(vec![]), (vec![], false));
+    }
+
+    #[test]
+    fn read_cuts_long_passages_at_a_break() {
+        use super::cut_to;
+        assert_eq!(cut_to("short", 100), "short");
+        let cut = cut_to("one two three four five six seven", 20);
+        assert_eq!(cut, "one two three…");
+        assert!(cut.len() <= 20);
+        // Never inside a character.
+        assert!(cut_to("ééééééééééé", 9).len() <= 9);
+    }
+
     #[test]
     fn irreversible_labels() {
         for desc in [
