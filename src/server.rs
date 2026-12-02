@@ -257,6 +257,9 @@ impl BrowserSessionServer {
             optional_bool(&args, "useMobileUA").unwrap_or(device.is_some_and(|d| d.mobile));
         let name = optional_str(&args, "name").map(str::to_string);
         let humanize = optional_bool(&args, "humanize");
+        // Stealth is a configure_session setting, taken here too because
+        // agents reach for it when opening a session for a guarded site.
+        let stealth = optional_bool(&args, "stealth");
         // A named session is reused while it lives, and otherwise starts
         // with the login last saved under its name, so a login outlives
         // the task, the session and a Chrome restart.
@@ -270,6 +273,9 @@ impl BrowserSessionServer {
                     .ok_or_else(|| anyhow!("session {id} closed while reopening it"))?;
                 if let Some(on) = humanize {
                     takeover::set_humanize(&id, on).await?;
+                }
+                if let Some(on) = stealth {
+                    self.set_stealth(&id, on).await?;
                 }
                 return Ok(ok_text_struct(
                     format!(
@@ -285,6 +291,9 @@ impl BrowserSessionServer {
         // Humanized input is the default; only turning it off is recorded.
         if humanize == Some(false) {
             takeover::set_humanize(&info.session_id, false).await?;
+        }
+        if let Some(on) = stealth {
+            self.set_stealth(&info.session_id, on).await?;
         }
         let Some(name) = name else {
             return Ok(ok_text_struct(
@@ -304,6 +313,14 @@ impl BrowserSessionServer {
             format!("Opened session {} as \"{name}\"{restored}", info.session_id),
             info,
         ))
+    }
+
+    /// Turn a session's stealth on or off, as configure_session does.
+    async fn set_stealth(&self, session_id: &str, on: bool) -> Result<()> {
+        let mut args = JsonObject::new();
+        args.insert("sessionId".into(), json!(session_id));
+        args.insert("stealth".into(), json!(on));
+        self.configure_session(args).await.map(|_| ())
     }
 
     async fn close_session(&self, args: JsonObject) -> Result<Text> {
@@ -493,10 +510,7 @@ impl BrowserSessionServer {
             }
         }
         if let Some(text) = optional_str(&args, "text") {
-            let body = format!(
-                "function() {{ return !!(document.body && document.body.innerText.includes({})); }}",
-                serde_json::to_string(text).unwrap_or_default()
-            );
+            let body = text_shown_fn(text);
             wait_until(
                 || async {
                     Ok(iso_eval_function(&page, &body)
@@ -614,7 +628,23 @@ impl BrowserSessionServer {
         let sessions = self.ctx.sessions().await?;
         let session_id = required_str(&args, "sessionId")?.to_string();
         let page = sessions.active_page(&session_id).await?;
-        let tree = snapshot::snapshot(&page).await?;
+        let within = match optional_str(&args, "selector") {
+            Some(sel) => {
+                let (css, _) = resolve_and_wait(&page, sel, 5_000).await?;
+                if crate::frames::current().is_some() {
+                    bail!(
+                        "`{sel}` is inside a frame; take the whole snapshot, which shows frames in place"
+                    );
+                }
+                let el = page
+                    .find_element(css.as_str())
+                    .await
+                    .with_context(|| format!("finding `{sel}`"))?;
+                Some(*el.backend_node_id.inner())
+            }
+            None => None,
+        };
+        let tree = snapshot::snapshot(&page, within).await?;
         Ok(ok_text(tree))
     }
 
@@ -627,7 +657,7 @@ impl BrowserSessionServer {
         // CDP Input (trusted events): reliably fires handlers AND grants user
         // activation, so it can open popups/new tabs that a synthetic JS
         // `.click()` cannot. Target a selector's center or explicit x/y.
-        let (aim, label) = if let Some(sel) = optional_str(&args, "selector") {
+        let (mut aim, label) = if let Some(sel) = optional_str(&args, "selector") {
             let timeout = optional_u64(&args, "timeout").unwrap_or(5_000);
             let (css, note) = resolve_and_wait(&page, sel, timeout).await?;
             let aim = aim_at(&page, &css).await?;
@@ -638,7 +668,7 @@ impl BrowserSessionServer {
             bail!("click requires either `selector` or both `x` and `y`");
         };
         let before = before_action(&page).await;
-        let hit = check_point(&page, aim.at, aim.css.as_deref(), &label).await?;
+        let hit = check_point(&page, &mut aim.at, aim.css.as_deref(), &label).await?;
         click_aim(&page, &aim, MouseButton::Left)
             .await
             .with_context(|| format!("clicking {label}"))?;
@@ -721,7 +751,7 @@ impl BrowserSessionServer {
         let sessions = self.ctx.sessions().await?;
         let session_id = required_str(&args, "sessionId")?.to_string();
         let page = sessions.active_page(&session_id).await?;
-        let (at, label, target) = if let Some(sel) = optional_str(&args, "selector") {
+        let (mut at, label, target) = if let Some(sel) = optional_str(&args, "selector") {
             let timeout = optional_u64(&args, "timeout").unwrap_or(5_000);
             let (css, note) = resolve_and_wait(&page, sel, timeout).await?;
             (
@@ -735,7 +765,7 @@ impl BrowserSessionServer {
             bail!("tap requires either `selector` or both `x` and `y`");
         };
         let before = before_action(&page).await;
-        let hit = check_point(&page, at, target.as_deref(), &label).await?;
+        let hit = check_point(&page, &mut at, target.as_deref(), &label).await?;
         touch_tap(&page, at)
             .await
             .with_context(|| format!("tapping {label}"))?;
@@ -1468,8 +1498,8 @@ impl BrowserSessionServer {
                         _ => {}
                     }
                     if touch {
-                        let at = aim_at(&page, &css).await?.at;
-                        check_point(&page, at, Some(&css), &el.desc).await?;
+                        let mut at = aim_at(&page, &css).await?.at;
+                        check_point(&page, &mut at, Some(&css), &el.desc).await?;
                         touch_tap(&page, at)
                             .await
                             .with_context(|| format!("tapping {}", el.desc))?;
@@ -1743,10 +1773,7 @@ impl BrowserSessionServer {
             return Ok(ok_text(format!("`{expr}` became {last}")));
         }
         let needle = text.unwrap();
-        let body = format!(
-            "function() {{ return document.body && document.body.innerText && document.body.innerText.includes({}); }}",
-            serde_json::to_string(&needle).unwrap()
-        );
+        let body = text_shown_fn(&needle);
         let page = &page;
         let body = &body;
         wait_until(
@@ -3873,8 +3900,8 @@ async fn select_by_hand(page: &Page, css: &str, index: usize) -> Result<bool> {
         return Ok(true);
     }
     let target = format!("jev-ref:{SELECT_PICK}:0");
-    let aim = aim_at(page, &target).await?;
-    check_point(page, aim.at, Some(&target), "the dropdown").await?;
+    let mut aim = aim_at(page, &target).await?;
+    check_point(page, &mut aim.at, Some(&target), "the dropdown").await?;
     click_aim(page, &aim, MouseButton::Left).await?;
     let human = crate::humanize::enabled();
     // A moment for the list to open, and to read it.
@@ -4283,8 +4310,8 @@ async fn radio_options(page: &Page, css: &str) -> Result<Option<Vec<String>>> {
 /// check that it is now the selected one.
 async fn pick_radio(page: &Page, i: usize, label: &str, option: &str) -> Result<()> {
     let target = format!("jev-ref:{RADIO_TARGETS}:{i}");
-    let aim = aim_at(page, &target).await?;
-    check_point(page, aim.at, Some(&target), label).await?;
+    let mut aim = aim_at(page, &target).await?;
+    check_point(page, &mut aim.at, Some(&target), label).await?;
     click_aim(page, &aim, MouseButton::Left)
         .await
         .with_context(|| format!("choosing {option:?} in {label}"))?;
@@ -4347,9 +4374,9 @@ async fn choose_option(page: &Page, css: &str, label: &str, want: Option<&str>) 
             direct: picked == Picked::Directly,
         });
     }
-    let opener = opening_point(page, css).await?;
+    let mut opener = opening_point(page, css).await?;
+    check_point(page, &mut opener.at, opener.css.as_deref(), label).await?;
     let (x, y) = opener.at;
-    check_point(page, opener.at, opener.css.as_deref(), label).await?;
     let mark = MARK_SHOWING_JS
         .replace("@@DEEP@@", jev::DEEP_FIND_JS)
         .replace("@@SEL@@", &js_str(css));
@@ -4424,9 +4451,9 @@ async fn choose_option(page: &Page, css: &str, label: &str, want: Option<&str>) 
         );
     };
     let opt = format!("jev-ref:{OPTION_PICKS}:{i}");
-    let aim = settled_aim(page, &opt).await?;
+    let mut aim = settled_aim(page, &opt).await?;
     let what = format!("the option {:?}", opts[i]);
-    check_point(page, aim.at, Some(&opt), &what).await?;
+    check_point(page, &mut aim.at, Some(&opt), &what).await?;
     click_aim(page, &aim, MouseButton::Left)
         .await
         .with_context(|| format!("clicking {what}"))?;
@@ -4680,8 +4707,8 @@ async fn current_url_title(page: &Page) -> Option<(String, String)> {
 /// Click an element's center through trusted CDP input, naming `label` in
 /// errors — the shared path of `act`'s element clicks.
 async fn click_label(page: &Page, css: &str, label: &str) -> Result<()> {
-    let aim = aim_at(page, css).await?;
-    check_point(page, aim.at, Some(css), label).await?;
+    let mut aim = aim_at(page, css).await?;
+    check_point(page, &mut aim.at, Some(css), label).await?;
     click_aim(page, &aim, MouseButton::Left)
         .await
         .with_context(|| format!("clicking {label}"))?;
@@ -5446,6 +5473,13 @@ struct Hit {
     /// The target is disabled, or ignores clicks along with its parent and
     /// labels, as in a greyed out part of a form.
     dead: bool,
+    /// When something else is at the point: why the target can't be
+    /// reached at all (hidden, no size, clipped by a collapsed container),
+    /// so the error says that instead of blaming what is there.
+    why: Option<String>,
+    /// When something else is at the point but part of the target is clear:
+    /// a point on that part, in the tab's viewport.
+    alt: Option<(f64, f64)>,
 }
 
 const DESCRIBE_JS: &str = concat!(
@@ -5475,25 +5509,46 @@ async fn hit_at(page: &Page, (x, y): (f64, f64), target: Option<&str>) -> Result
         "function() {{ {deep} {desc} var base = globalThis.__bsBase || {{ x: 0, y: 0 }}; \
          var x = {x} - base.x, y = {y} - base.y, sel = {sel}; \
          if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return {{ off: true }}; \
-         var el = document.elementFromPoint(x, y), ox = 0, oy = 0; \
-         for (var i = 0; el && i < 10; i++) {{ \
-           if (el.shadowRoot) {{ var inner = el.shadowRoot.elementFromPoint(x - ox, y - oy); \
-             if (inner && inner !== el) {{ el = inner; continue; }} }} \
-           if (el.tagName === 'IFRAME') {{ var d = null; try {{ d = el.contentDocument; }} catch (e) {{}} \
-             if (d) {{ var r = el.getBoundingClientRect(); ox += r.left + el.clientLeft; oy += r.top + el.clientTop; \
-               var inside = d.elementFromPoint(x - ox, y - oy); if (inside) {{ el = inside; continue; }} }} }} \
-           break; }} \
+         var pick = function(x, y) {{ var el = document.elementFromPoint(x, y), ox = 0, oy = 0; \
+           for (var i = 0; el && i < 10; i++) {{ \
+             if (el.shadowRoot) {{ var inner = el.shadowRoot.elementFromPoint(x - ox, y - oy); \
+               if (inner && inner !== el) {{ el = inner; continue; }} }} \
+             if (el.tagName === 'IFRAME') {{ var d = null; try {{ d = el.contentDocument; }} catch (e) {{}} \
+               if (d) {{ var r = el.getBoundingClientRect(); ox += r.left + el.clientLeft; oy += r.top + el.clientTop; \
+                 var inside = d.elementFromPoint(x - ox, y - oy); if (inside) {{ el = inside; continue; }} }} }} \
+             break; }} \
+           return el; }}; \
          var up = function(n) {{ return n.parentNode || n.host || (n.defaultView && n.defaultView.frameElement) || null; }}; \
          var within = function(a, b) {{ for (var n = a; n; n = up(n)) if (n === b) return true; return false; }}; \
          var h = sel ? __bsDeep(sel) : null, target = h && h.el; \
-         var bare = el && (el.tagName === 'BODY' || el.tagName === 'HTML'); \
-         var ok = !target || !el || within(el, target) || (!bare && within(target, el)); \
-         if (!ok) {{ for (var n = el; n; n = up(n)) if (n.tagName === 'LABEL') {{ \
-           ok = n.control === target || within(target, n); break; }} }} \
+         var lands = function(el) {{ var bare = el && (el.tagName === 'BODY' || el.tagName === 'HTML'); \
+           var ok = !target || !el || within(el, target) || (!bare && within(target, el)); \
+           if (!ok) {{ for (var n = el; n; n = up(n)) if (n.tagName === 'LABEL') {{ \
+             ok = n.control === target || within(target, n); break; }} }} \
+           return ok; }}; \
+         var el = pick(x, y), ok = lands(el); \
          var pe = function(n) {{ return getComputedStyle(n).pointerEvents === 'none'; }}; \
          var dead = !!target && target.nodeType === 1 && ((target.matches && target.matches(':disabled')) || \
            (pe(target) && target.parentElement && pe(target.parentElement) && !(target.labels && [].some.call(target.labels, function(l) {{ return !pe(l); }})))); \
-         return {{ hit: __bsDesc(el), ok: ok, dead: dead }}; }}",
+         var why = null, alt = null; \
+         if (!ok && target && target.nodeType === 1 && target.ownerDocument === document) {{ \
+           var cs = getComputedStyle(target), r = target.getBoundingClientRect(); \
+           if (cs.visibility === 'hidden' || cs.visibility === 'collapse') why = 'is hidden (visibility: ' + cs.visibility + ')'; \
+           else if (r.width < 1 || r.height < 1) why = 'has no size (collapsed or not laid out)'; \
+           for (var a = target; !why && a && a.nodeType === 1; a = a.parentElement || (a.getRootNode().host || null)) \
+             if (parseFloat(getComputedStyle(a).opacity) === 0) why = 'is invisible (opacity 0' + (a === target ? '' : ' on ' + __bsDesc(a)) + ')'; \
+           for (var c = target.parentElement; !why && c && c !== document.body; c = c.parentElement) {{ \
+             var s = getComputedStyle(c); \
+             if (s.overflowX === 'visible' && s.overflowY === 'visible') continue; \
+             var cr = c.getBoundingClientRect(); \
+             if (Math.min(r.bottom, cr.bottom) - Math.max(r.top, cr.top) < 1 || Math.min(r.right, cr.right) - Math.max(r.left, cr.left) < 1) \
+               why = 'is cut off by ' + __bsDesc(c) + ', which clips it (a collapsed section, or scrolled out of it); open or scroll that first'; }} \
+           if (!why) {{ var spots = [[.5, .2], [.5, .8], [.2, .5], [.8, .5], [.25, .25], [.75, .25], [.25, .75], [.75, .75]]; \
+             for (var k = 0; k < spots.length && !alt; k++) {{ \
+               var px = r.left + r.width * spots[k][0], py = r.top + r.height * spots[k][1]; \
+               if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight) continue; \
+               if (lands(pick(px, py))) alt = [px + base.x, py + base.y]; }} }} }} \
+         return {{ hit: __bsDesc(el), ok: ok, dead: dead, why: why, alt: alt}}; }}",
         deep = jev::DEEP_FIND_JS,
         desc = DESCRIBE_JS,
         sel = target.map_or("null".to_string(), |t| serde_json::to_string(t)
@@ -5509,6 +5564,11 @@ async fn hit_at(page: &Page, (x, y): (f64, f64), target: Option<&str>) -> Result
         ok: v.get("ok").and_then(Value::as_bool).unwrap_or(true),
         off: v.get("off").and_then(Value::as_bool).unwrap_or(false),
         dead: v.get("dead").and_then(Value::as_bool).unwrap_or(false),
+        why: v.get("why").and_then(Value::as_str).map(str::to_string),
+        alt: v
+            .get("alt")
+            .and_then(Value::as_array)
+            .and_then(|a| Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?))),
     })
 }
 
@@ -5519,10 +5579,11 @@ async fn hit_at(page: &Page, (x, y): (f64, f64), target: Option<&str>) -> Result
 /// `click`, `tap` and `act`. Returns what is at the point.
 async fn check_point(
     page: &Page,
-    at: (f64, f64),
+    point: &mut (f64, f64),
     target: Option<&str>,
     label: &str,
 ) -> Result<String> {
+    let at = *point;
     // Inside a frame, the page around it can still cover the point (a
     // cookie banner over an embedded form): it has to reach a frame there.
     if crate::frames::current().is_some() {
@@ -5565,6 +5626,18 @@ async fn check_point(
         bail!("{label} can't be clicked: the page has it disabled (greyed out, ignores clicks)");
     }
     if !hit.ok {
+        if let Some(why) = &hit.why {
+            bail!("{label} {why}, so nothing was clicked");
+        }
+        // Part of it is clear (a badge or a sticky bar over its middle):
+        // aim there instead.
+        if let Some(alt) = hit.alt {
+            let again = hit_at(page, alt, target).await?;
+            if again.ok && !again.off {
+                *point = alt;
+                return Ok(again.hit);
+            }
+        }
         bail!(
             "{label} is covered by {} at ({:.0}, {:.0}), so nothing was clicked; close or remove what covers it (a popup, banner or overlay), or target that element if it is what you meant",
             hit.hit,
@@ -6403,6 +6476,25 @@ const LONG_REQUEST_MS: u64 = 5_000;
 /// limit (60 s on Executor) room for several navigations and their waits.
 const NAVIGATE_TIMEOUT_MS: u64 = 15_000;
 
+/// A function for `iso_eval_function` that is true once `needle` shows in
+/// the document's text, open shadow roots' included (web components such as
+/// Home Assistant's cards keep theirs there, out of `innerText`). The shared
+/// check of `wait_for` and `navigate`'s `text`.
+fn text_shown_fn(needle: &str) -> String {
+    format!(
+        "function() {{ var n = {}; \
+         if (document.body && String(document.body.innerText || '').includes(n)) return true; \
+         var hit = false; \
+         var walk = function(root, depth) {{ if (hit || depth > 8) return; \
+           root.querySelectorAll('*').forEach(function(e) {{ if (hit || !e.shadowRoot) return; \
+             var t = ''; for (var i = 0; i < e.shadowRoot.children.length; i++) t += (e.shadowRoot.children[i].innerText || '') + ' '; \
+             if (t.includes(n)) {{ hit = true; return; }} \
+             walk(e.shadowRoot, depth + 1); }}); }}; \
+         walk(document, 0); return hit; }}",
+        serde_json::to_string(needle).unwrap_or_default()
+    )
+}
+
 /// How long without a new request counts as the network gone quiet.
 const NETWORK_QUIET_MS: u64 = 500;
 
@@ -6557,6 +6649,11 @@ fn tool_defs() -> Vec<Tool> {
                         "name",
                         &str_t,
                         "Reuse the open session with this name, or open one with the login saved under it; its login is saved under the name on takeover and close.",
+                    ),
+                    (
+                        "stealth",
+                        &bool_t,
+                        "Start with stealth on (true) or off (false), as configure_session's `stealth` sets it: on hides the CDP Runtime.enable tell from bot detection, but turns console capture off and runs `evaluate` in an isolated world. Default: the server's default; configure_session changes it later.",
                     ),
                     (
                         "humanize",
@@ -6731,8 +6828,18 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "take_snapshot",
-            "Return the accessibility tree of the session's active tab as indented text: each node's role and name (links, buttons, headings, form fields and their labels, and current values), nested by structure. A control the page gives no name shows what its icon is, as `button (icon \"trash\")`, read from the icon's markup. Use it to find what's on the page and what to click or type into, far more cheaply than take_screenshot; use take_screenshot when visual layout matters, and evaluate for data not shown as text. It reads the page without changing it and returns the whole tree, so a large page gives long output.",
-            object_schema(&[session_id], &["sessionId"]),
+            "Return the accessibility tree of the session's active tab as indented text: each node's role and name (links, buttons, headings, form fields and their labels, and current values), nested by structure. A control the page gives no name shows what its icon is, as `button (icon \"trash\")`, read from the icon's markup. Use it to find what's on the page and what to click or type into, far more cheaply than take_screenshot; use take_screenshot when visual layout matters, and evaluate for data not shown as text. It reads the page without changing it and returns the whole tree, so a large page gives long output: pass `selector` for one part of it. Wrappers that say nothing (unnamed generic nodes) and per-line text boxes are left out.",
+            object_schema(
+                &[
+                    session_id,
+                    (
+                        "selector",
+                        &str_t,
+                        "Only the tree under this element (CSS, or plain words as the other tools take them), e.g. a form, a dialog or a product list. Default: the whole page.",
+                    ),
+                ],
+                &["sessionId"],
+            ),
             read_only(),
         ),
         tool(

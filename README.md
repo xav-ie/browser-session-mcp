@@ -207,7 +207,7 @@ turns passkey prompts down, so sites fall back to a password or a code.
 <summary><b>Every tool with its arguments</b></summary>
 
 **Sessions**
-- `open_browser_session({ device?, viewport?, useMobileUA?, userAgent?, name?, humanize? })` → `{ sessionId, pageCount, activeUrl }`: `device` is a preset (`pixel-7`, `galaxy-s23`, `iphone-15`, `iphone-se`, `ipad-air`, `laptop`, `desktop-1080p`) setting the screen, pixel ratio, User-Agent and touch; `useMobileUA` makes it a touch phone (mobile UA, device metrics and a touch screen); `viewport.deviceScaleFactor` sets the pixel ratio and `userAgent` replaces the User-Agent, overriding a preset's; `name` reuses the open session with that name, or opens one with the login saved under it, and saves its login when a takeover finishes and when it closes; `humanize` (default `true`) moves, clicks, types and scrolls like a person so bot detection that watches input passes, and `false` makes input direct and faster (see [Humanized input](docs/how-it-works.md#humanized-input))
+- `open_browser_session({ device?, viewport?, useMobileUA?, userAgent?, name?, humanize?, stealth? })` → `{ sessionId, pageCount, activeUrl }`: `device` is a preset (`pixel-7`, `galaxy-s23`, `iphone-15`, `iphone-se`, `ipad-air`, `laptop`, `desktop-1080p`) setting the screen, pixel ratio, User-Agent and touch; `useMobileUA` makes it a touch phone (mobile UA, device metrics and a touch screen); `viewport.deviceScaleFactor` sets the pixel ratio and `userAgent` replaces the User-Agent, overriding a preset's; `name` reuses the open session with that name, or opens one with the login saved under it, and saves its login when a takeover finishes and when it closes; `humanize` (default `true`) moves, clicks, types and scrolls like a person so bot detection that watches input passes, and `false` makes input direct and faster (see [Humanized input](docs/how-it-works.md#humanized-input)); `stealth` starts it with stealth on or off, as `configure_session` sets it
 - `close_browser_session({ sessionId })`: safe to call twice; a named session saves its login first
 - `list_browser_sessions()`
 
@@ -222,7 +222,7 @@ turns passkey prompts down, so sites fall back to a password or a code.
 
 **Seeing the page**
 - `take_screenshot({ sessionId, fullPage?, selector?, scale?, save? })`: a PNG of the screen, the whole page or one element; `save` writes it under `$STATE_DIR/screenshots/<sessionId>/`, kept after the session closes, and returns `{ path, bytes }` instead, for callers that can't take an image
-- `take_snapshot({ sessionId })`: the accessibility tree as indented text; an unnamed control shows what its icon is, as `button (icon "trash")`
+- `take_snapshot({ sessionId, selector? })`: the accessibility tree as indented text, or with `selector` only one part of it; an unnamed control shows what its icon is, as `button (icon "trash")`, and empty wrappers and per-line text boxes are left out
 - `ask({ sessionId, question, options? })` → `{ answer, probability, probabilities? }`: asks Jev about the page as it is now, yes/no or which of your `options` fits, in one cheap call
 - `read({ sessionId, question, maxChars? })` → `{ text, note, pageChars, passages, kept, filtered, closest }`: only the passages of the page that help answer `question`, under their headings; a page under 8,000 characters comes back whole, and when nothing looks relevant the closest three come back with `closest: true`
 

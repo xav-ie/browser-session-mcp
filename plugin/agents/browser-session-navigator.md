@@ -48,7 +48,8 @@ bot check and `"login"` a sign-in form: hand those to a person with
 `request_human_takeover`. `navigate({ sessionId, reload: true })` reloads.
 
 **Reading the page**
-- `take_snapshot({ sessionId })` — the accessibility tree as indented text.
+- `take_snapshot({ sessionId, selector? })` — the accessibility tree as indented text
+  (`selector` limits it to one part of the page, such as a form or a dialog).
   **This is your primary way to understand a page** — cheap, structured, and
   what you use to find elements and build selectors.
 - `take_screenshot({ sessionId, fullPage? })` — PNG (base64). Use when you need

@@ -52,7 +52,10 @@ async fn run(name: &str, args: &JsonObject, token: &str) -> Result<CallToolResul
     let mut relay = Relay::connect(&Store::shared(), token).await?;
     let mut out = match name {
         "navigate" => navigate(&mut relay, args).await?,
-        "take_snapshot" => snapshot(&mut relay).await?,
+        "take_snapshot" => {
+            unsupported(args, &["selector"])?;
+            snapshot(&mut relay).await?
+        }
         "take_screenshot" => screenshot(&mut relay, args, token).await?,
         "click" => click(&mut relay, args).await?,
         "type" => type_text(&mut relay, args).await?,

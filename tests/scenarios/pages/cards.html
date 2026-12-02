@@ -1,0 +1,17 @@
+<!doctype html>
+<title>Cards</title>
+<!-- A dashboard of web components, like Home Assistant's: each card draws
+     its text inside its own shadow root, a moment after the page loads. -->
+<main>
+  <div><div><home-card id="bedroom"></home-card></div></div>
+  <section aria-label="Kitchen"><div><button>Kettle</button></div></section>
+</main>
+<script>
+  customElements.define("home-card", class extends HTMLElement {
+    connectedCallback() {
+      setTimeout(() => {
+        this.attachShadow({ mode: "open" }).innerHTML = "<h2>Bedroom</h2><div><button>Lights</button></div>";
+      }, 300);
+    }
+  });
+</script>

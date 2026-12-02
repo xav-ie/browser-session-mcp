@@ -252,6 +252,44 @@ const SCENARIOS = [
     },
   },
   {
+    id: "hidden-or-part-covered",
+    about: "A click says when its target is hidden or folded away instead of blaming what's there, and aims past a badge over part of it",
+    async run({ call, raw, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: `${SITE}/partial.html` });
+      const r = await call("click", { sessionId, selector: "#apply" });
+      expect(r.hit?.startsWith("button#apply"), `the click lands on the clear part of the button: ${r.hit}`);
+      expect((await js(call, sessionId, "document.title")) === "applied", "the button was clicked");
+      const folded = await raw("click", { sessionId, selector: "#black" });
+      expect(folded.isError && text(folded).includes("cut off by div.group"), `a folded-away swatch says what clips it: ${text(folded).slice(0, 200)}`);
+      const hidden = await raw("click", { sessionId, selector: "#dismissed" });
+      expect(hidden.isError && text(hidden).includes("is hidden"), `a hidden button says so: ${text(hidden).slice(0, 200)}`);
+    },
+  },
+  {
+    id: "lean-snapshots",
+    about: "Snapshots leave out per-line text boxes and empty wrappers, take one part of the page, and wait_for finds text in shadow roots",
+    async run({ call, raw, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: `${SITE}/cards.html` });
+      await call("wait_for", { sessionId, text: "Bedroom", timeout: 3000 });
+      const tree = text(await raw("take_snapshot", { sessionId }));
+      expect(tree.includes('heading "Bedroom"') && tree.includes('button "Kettle"'), `the tree has the cards: ${tree}`);
+      expect(!/InlineTextBox|^\s*generic$/m.test(tree), `no text boxes or empty wrappers: ${tree}`);
+      const part = text(await raw("take_snapshot", { sessionId, selector: 'section[aria-label="Kitchen"]' }));
+      expect(part.includes('button "Kettle"') && !part.includes("Bedroom"), `only the Kitchen part: ${part}`);
+    },
+  },
+  {
+    id: "stealth-at-open",
+    about: "open_browser_session takes stealth, as configure_session does",
+    async run({ call, session }) {
+      const sessionId = await session({ stealth: true });
+      const s = await call("configure_session", { sessionId });
+      expect(s.stealth === true, `the session opened with stealth on: ${JSON.stringify(s)}`);
+    },
+  },
+  {
     id: "hidden-and-far",
     about: "A hidden button fails instead of a click at (0, 0); one far down a smooth-scrolling page is hit",
     async run({ call, raw, session }) {
