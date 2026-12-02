@@ -392,6 +392,57 @@ const SCENARIOS = [
     },
   },
   {
+    id: "wait-after-action",
+    about: "click waits for what the action brings (text, a spinner gone) instead of a fixed pause, and says when it ran out",
+    async run({ call, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: `${SITE}/later.html` });
+      const r = await call("click", { sessionId, selector: "#save", waitFor: { text: "Saved" } });
+      expect(r.settled?.startsWith("Then the page settled"), `the click waited for the text: ${JSON.stringify(r)}`);
+      expect((await js(call, sessionId, "document.getElementById('status').textContent")) === "Saved", "it was there when the click returned");
+      await call("navigate", { sessionId, url: `${SITE}/later.html` });
+      await call("click", { sessionId, selector: "#save" });
+      await call("wait_for", { sessionId, selector: "#spinner", state: "hidden", timeout: 3000 });
+      expect((await js(call, sessionId, "document.getElementById('status').textContent")) === "Saved", "wait_for state hidden waited out the spinner");
+      const late = await call("click", { sessionId, selector: "#save", waitFor: { text: "Never", timeout: 500 } });
+      expect(late.settled?.includes("timed out waiting for \"Never\" to show"), `a wait that runs out is reported, not thrown: ${late.settled}`);
+    },
+  },
+  {
+    id: "reaped-session",
+    about: "The reaper saves a named session's login before closing it, and a call on a reaped session says so",
+    async run({ call, raw, opened }) {
+      const name = `reaped-${process.pid}`;
+      try {
+        const a = await call("open_browser_session", { name });
+        opened.push(a.sessionId);
+        await call("navigate", { sessionId: a.sessionId, url: `${SITE}/home.html` });
+        await call("evaluate", { sessionId: a.sessionId, expression: "(document.cookie = 'login=kept; max-age=3600; path=/', 1)" });
+        const listed = (await call("list_browser_sessions", {})).sessions?.find((s) => s.sessionId === a.sessionId);
+        expect(listed?.name === name && listed.createdAt && listed.lastUsedAt, `the list names it, with its times: ${JSON.stringify(listed)}`);
+        // Let the state flush and the session go idle, then reap anything idle over a second.
+        await new Promise((r) => setTimeout(r, 2500));
+        const reaper = spawn(mcpBin, ["reaper"], {
+          env: { ...process.env, STATE_DIR: stateDir, MAX_IDLE_HOURS: String(1 / 3600) },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let out = "";
+        reaper.stdout.on("data", (d) => (out += d));
+        reaper.stderr.on("data", (d) => (out += d));
+        await new Promise((r) => reaper.on("exit", r));
+        expect(out.includes(`Reaped ${a.sessionId}`), `the reaper closed it: ${out.slice(-400)}`);
+        const gone = await raw("navigate", { sessionId: a.sessionId, url: `${SITE}/home.html` });
+        expect(gone.isError && text(gone).includes("by the idle reaper"), `a call on it says it was reaped: ${text(gone).slice(0, 200)}`);
+        const b = await call("open_browser_session", { name });
+        opened.push(b.sessionId);
+        await call("navigate", { sessionId: b.sessionId, url: `${SITE}/home.html` });
+        expect((await js(call, b.sessionId, "document.cookie")).includes("login=kept"), "reopening the name brings the login back");
+      } finally {
+        await call("delete_browser_state", { name }).catch(() => {});
+      }
+    },
+  },
+  {
     id: "one-call-at-a-time",
     about: "Two agents on one session take turns instead of fighting over the page",
     async run({ call, session }) {

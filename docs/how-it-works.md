@@ -58,7 +58,9 @@ first argument:
   with `Restart=always` so the capture gap during a crash is seconds.
 - **`browser-session reaper`** — one-shot sweeper (run on a timer). Disposes
   contexts idle longer than `MAX_IDLE_HOURS` and closes orphan tabs that belong
-  to no tracked session, then prunes the state file and stale logs.
+  to no tracked session, then prunes the state file and stale logs. A named
+  session's login is saved under its name first, and each closed session is
+  noted in `$STATE_DIR/reaped.log`, so a later call on it says it was reaped.
 - **`browser-session takeover`** — tiny HTTP daemon serving the human-takeover
   UI (a static [Astro app](../frontend)). It never touches Chrome; the page's JS
   talks CDP straight to the browser. See [Human takeover](workflows.md#human-takeover).
