@@ -41,8 +41,11 @@ explicitly asked you to tear down (it's idempotent).
 tab marked `*`), `switch_tab({ sessionId, tabIndex })`,
 `close_tab({ sessionId, tabIndex })`.
 
-**Navigation** — `navigate({ sessionId, url, timeout? })` — resolves after the
-load event.
+**Navigation** — `navigate({ sessionId, url, timeout?, waitUntil? })` — resolves
+after the load event and returns `{ url, title, status?, blocked?, stillLoading? }`,
+so there's no need to `evaluate` the title after it. `blocked: "challenge"` is a
+bot check and `"login"` a sign-in form: hand those to a person with
+`request_human_takeover`. `navigate({ sessionId, reload: true })` reloads.
 
 **Reading the page**
 - `take_snapshot({ sessionId })` — the accessibility tree as indented text.

@@ -38,6 +38,8 @@ const server = http.createServer((req, res) => {
     req.on("end", () => res.writeHead(204).end());
     return;
   }
+  // An image that never finishes, holding back a page's load event.
+  if (name === "never.png") return;
   // An API that takes a while, for pages that fill themselves in.
   if (name === "slow.json") {
     setTimeout(() => res.writeHead(200, { "content-type": "application/json" }).end('{"count":12}'), 800);
@@ -187,6 +189,66 @@ const SCENARIOS = [
       await call("navigate", { sessionId, url: `${SITE}/app.html`, text: "12 products" });
       const missing = await raw("navigate", { sessionId, url: `${SITE}/app.html`, text: "no such text", settleTimeout: 1500 });
       expect(missing.isError && text(missing).includes("didn't appear"), `text that never shows fails: ${text(missing).slice(0, 120)}`);
+    },
+  },
+  {
+    id: "navigate-hash-reload",
+    about: "A hash-only navigate returns at once, the same URL loads again, and reload: true reloads",
+    async run({ call, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: `${SITE}/hash.html` });
+      const t0 = Date.now();
+      const hash = await call("navigate", { sessionId, url: `${SITE}/hash.html#c=593` });
+      expect(Date.now() - t0 < 3000, `a hash change doesn't wait for a load that never comes: ${Date.now() - t0}ms`);
+      expect(hash.url.endsWith("#c=593"), `it reports the new hash: ${hash.url}`);
+      expect((await js(call, sessionId, "document.getElementById('view').textContent")) === "view c=593", "the page routed on it");
+      const first = await js(call, sessionId, "window.loadedAt");
+      await call("navigate", { sessionId, url: `${SITE}/hash.html#c=593` });
+      const second = await js(call, sessionId, "window.loadedAt");
+      expect(second > first, "the same URL again loads the page again");
+      await call("navigate", { sessionId, reload: true });
+      expect((await js(call, sessionId, "window.loadedAt")) > second, "reload: true loads it again");
+    },
+  },
+  {
+    id: "navigate-stalled-load",
+    about: "A page whose load event never comes returns stillLoading, and the next navigate isn't held up",
+    async run({ call, session }) {
+      const sessionId = await session();
+      const r = await call("navigate", { sessionId, url: `${SITE}/stalls.html`, timeout: 2000 });
+      expect(r.stillLoading === true && r.title === "Stalls", `the showing page comes back, still loading: ${JSON.stringify(r)}`);
+      const quick = await call("navigate", { sessionId, url: `${SITE}/stalls.html`, waitUntil: "domcontentloaded" });
+      expect(!quick.stillLoading, `domcontentloaded doesn't wait for the image: ${JSON.stringify(quick)}`);
+      const t0 = Date.now();
+      await call("navigate", { sessionId, url: `${SITE}/home.html` });
+      expect(Date.now() - t0 < 3000, `the next navigate isn't held by the last: ${Date.now() - t0}ms`);
+    },
+  },
+  {
+    id: "navigate-reports-page",
+    about: "navigate reports the title, an error status, a bot check and a sign-in form",
+    async run({ call, raw, session }) {
+      const sessionId = await session();
+      const home = await call("navigate", { sessionId, url: `${SITE}/home.html` });
+      expect(home.status === 200 && home.title && !home.blocked, `a plain page: ${JSON.stringify(home)}`);
+      const missing = await call("navigate", { sessionId, url: `${SITE}/nope.html` });
+      expect(missing.status === 404, `a missing page reports 404: ${JSON.stringify(missing)}`);
+      const wall = await call("navigate", { sessionId, url: `${SITE}/challenge.html` });
+      expect(wall.blocked === "challenge", `a bot check: ${JSON.stringify(wall)}`);
+      const login = await call("navigate", { sessionId, url: `${SITE}/login.html` });
+      expect(login.blocked === "login", `a sign-in form: ${JSON.stringify(login)}`);
+      const bad = await raw("navigate", { sessionId, url: "http://nonexistent.invalid/" });
+      expect(bad.isError && text(bad).includes(sessionId), `a failed load names the session, still open: ${text(bad).slice(0, 200)}`);
+    },
+  },
+  {
+    id: "read-blank-page",
+    about: "read on a page with no text says so instead of returning nothing",
+    async run({ call, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: "about:blank" });
+      const r = await call("read", { sessionId, question: "the price" });
+      expect(r.pageChars === 0 && r.note.includes("no visible text"), `the note explains: ${JSON.stringify(r)}`);
     },
   },
   {

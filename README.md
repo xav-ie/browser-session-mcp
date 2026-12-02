@@ -218,13 +218,13 @@ turns passkey prompts down, so sites fall back to a password or a code.
 - `close_tab({ sessionId, tabIndex })`
 
 **Navigation**
-- `navigate({ sessionId, url, timeout?, waitUntil?, text?, settleTimeout? })`: returns after the load event, or with `waitUntil: "networkidle"` once requests go quiet, or once `text` shows, for pages that render themselves after loading
+- `navigate({ sessionId, url | reload, timeout?, waitUntil?, text?, settleTimeout? })` → `{ url, title, status?, blocked?, stillLoading? }`: returns after the load event (`waitUntil: "domcontentloaded"` sooner), or with `waitUntil: "networkidle"` once requests go quiet, or once `text` shows, for pages that render themselves after loading. Reports the HTTP status and `blocked: "challenge" | "login"` for a bot check or sign-in form; a hash-only change returns at once, and a page still loading after `timeout` (default 15 s) comes back with `stillLoading` instead of an error
 
 **Seeing the page**
 - `take_screenshot({ sessionId, fullPage?, selector?, scale?, save? })`: a PNG of the screen, the whole page or one element; `save` writes it under `$STATE_DIR/screenshots/<sessionId>/`, kept after the session closes, and returns `{ path, bytes }` instead, for callers that can't take an image
 - `take_snapshot({ sessionId })`: the accessibility tree as indented text; an unnamed control shows what its icon is, as `button (icon "trash")`
 - `ask({ sessionId, question, options? })` → `{ answer, probability, probabilities? }`: asks Jev about the page as it is now, yes/no or which of your `options` fits, in one cheap call
-- `read({ sessionId, question, maxChars? })` → `{ text, pageChars, passages, kept, filtered }`: only the passages of the page that help answer `question`, under their headings; a page under 8,000 characters comes back whole
+- `read({ sessionId, question, maxChars? })` → `{ text, note, pageChars, passages, kept, filtered, closest }`: only the passages of the page that help answer `question`, under their headings; a page under 8,000 characters comes back whole, and when nothing looks relevant the closest three come back with `closest: true`
 
 **Acting on it** (real CDP input, not synthetic JavaScript events)
 - `act({ sessionId, goal, values?, maxSteps? })` → `{ status, goal, steps, url, title }`: a Jev-driven loop toward a goal — click, type (from `values`), select, scroll, wait or back per step, checking goal-met, dead-end, login and error walls each round until it finishes, gets stuck or runs out of budget

@@ -124,7 +124,7 @@ async fn where_now(relay: &mut Relay) -> Result<(String, String)> {
 }
 
 async fn navigate(relay: &mut Relay, args: &JsonObject) -> Result<CallToolResult> {
-    unsupported(args, &["waitUntil", "text", "settleTimeout"])?;
+    unsupported(args, &["waitUntil", "text", "settleTimeout", "reload"])?;
     let url = required(args, "url")?;
     let timeout = args
         .get("timeout")
