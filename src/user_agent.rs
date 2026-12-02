@@ -2,9 +2,8 @@
 //!
 //! The metadata is kept as a raw JSON Value matching CDP's
 //! `Network.UserAgentMetadata` shape — that way we can serialize/deserialize
-//! it through the state file and the chromiumoxide-typed
-//! `SetUserAgentOverrideParams` without maintaining parallel struct
-//! definitions.
+//! it through the state file and send it as is ([`RawUaOverride`]) without
+//! maintaining parallel struct definitions.
 use anyhow::{Context, Result, anyhow};
 use chromiumoxide::Browser;
 use chromiumoxide::cdp::browser_protocol::browser::GetVersionParams;
@@ -77,6 +76,39 @@ fn brand_list(major: &str, full: Option<&str>) -> Value {
     Value::Array(list)
 }
 
+/// `Network.setUserAgentOverride` with the metadata as JSON, for
+/// chromiumoxide's `execute`. Its typed params drop the metadata's
+/// `fullVersion`, which Chrome then reports empty (`uaFullVersion`), unlike
+/// any real browser.
+#[derive(Debug, serde::Serialize)]
+pub struct RawUaOverride {
+    #[serde(rename = "userAgent")]
+    user_agent: String,
+    /// Absent for a User-Agent other than Chrome's (a Safari preset), which
+    /// sends no client hints.
+    #[serde(rename = "userAgentMetadata", skip_serializing_if = "Option::is_none")]
+    metadata: Option<Value>,
+}
+
+impl From<&UaOverride> for RawUaOverride {
+    fn from(o: &UaOverride) -> Self {
+        Self {
+            user_agent: o.user_agent.clone(),
+            metadata: Some(o.metadata.clone()).filter(|m| m.is_object()),
+        }
+    }
+}
+
+impl chromiumoxide::Method for RawUaOverride {
+    fn identifier(&self) -> chromiumoxide::types::MethodId {
+        "Network.setUserAgentOverride".into()
+    }
+}
+
+impl chromiumoxide::Command for RawUaOverride {
+    type Response = Value;
+}
+
 pub async fn resolve(browser: &Browser, use_mobile: bool) -> Result<UaOverride> {
     let ChromeVersion { full, major } = chrome_version(browser).await?;
     // Must match what this Chrome actually emits, or client-hint consistency
@@ -92,6 +124,7 @@ pub async fn resolve(browser: &Browser, use_mobile: bool) -> Result<UaOverride> 
             metadata: json!({
                 "brands": brands,
                 "fullVersionList": full_version_list,
+                "fullVersion": full,
                 "platform": "Android",
                 "platformVersion": "14",
                 "architecture": "",
@@ -108,9 +141,12 @@ pub async fn resolve(browser: &Browser, use_mobile: bool) -> Result<UaOverride> 
             metadata: json!({
                 "brands": brands,
                 "fullVersionList": full_version_list,
+                "fullVersion": full,
                 "platform": "Linux",
                 "platformVersion": "",
                 "architecture": "x86",
+                "bitness": "64",
+                "wow64": false,
                 "model": "",
                 "mobile": false,
                 "formFactors": ["Desktop"],
@@ -136,6 +172,30 @@ pub const BLOCKED_LOOPBACK: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn raw_override_keeps_every_metadata_field() {
+        use super::{RawUaOverride, UaOverride};
+        use serde_json::json;
+        let o = UaOverride {
+            user_agent: "UA".into(),
+            metadata: json!({ "fullVersion": "155.0.8059.39", "bitness": "64", "wow64": false }),
+        };
+        let v = serde_json::to_value(RawUaOverride::from(&o)).unwrap();
+        assert_eq!(v["userAgent"], "UA");
+        assert_eq!(v["userAgentMetadata"]["fullVersion"], "155.0.8059.39");
+        assert_eq!(v["userAgentMetadata"]["bitness"], "64");
+        assert_eq!(v["userAgentMetadata"]["wow64"], false);
+        let safari = UaOverride {
+            user_agent: "Safari".into(),
+            metadata: serde_json::Value::Null,
+        };
+        let v = serde_json::to_value(RawUaOverride::from(&safari)).unwrap();
+        assert!(
+            v.get("userAgentMetadata").is_none(),
+            "no metadata is sent as none: {v}"
+        );
+    }
+
     use super::brand_list;
 
     fn brands(major: &str) -> Vec<(String, String)> {

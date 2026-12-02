@@ -12,7 +12,6 @@ use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::{
     browser::{Bounds, BrowserContextId, GetWindowForTargetParams, SetWindowBoundsParams},
     emulation::{SetDeviceMetricsOverrideParams, SetTouchEmulationEnabledParams},
-    network::SetUserAgentOverrideParams,
     page::GetLayoutMetricsParams,
     target::{
         CloseTargetParams, CreateBrowserContextParams, CreateTargetParams, GetTargetsParams,
@@ -622,12 +621,7 @@ impl SessionManager {
     }
 
     async fn apply_user_agent(&self, page: &Page, override_: &UaOverride) -> Result<()> {
-        let params: SetUserAgentOverrideParams = serde_json::from_value(serde_json::json!({
-            "userAgent": override_.user_agent,
-            "userAgentMetadata": override_.metadata,
-        }))
-        .context("constructing SetUserAgentOverrideParams from UA override")?;
-        page.execute(params)
+        page.execute(crate::user_agent::RawUaOverride::from(override_))
             .await
             .context("Network.setUserAgentOverride")?;
         Ok(())
