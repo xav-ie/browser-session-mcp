@@ -1,5 +1,5 @@
 {
- "inputs": "e3dc59505bbc06b05f338670f05b2d776e90785fe8cbfcb667d9b39754ac5b95",
+ "inputs": "839c3d6b91204346ca8bc60bb47dd2033ffde3faced8dfd3c601474cd70d161d",
  "answers": {
   "0595f537bf5a8fc67180": {
    "model": "jev-1.14.0",
@@ -18,9 +18,9 @@
       "e2": 0.95,
       "e3": 0,
       "press_key": 0,
-      "scroll_down": 0.03,
+      "scroll_down": 0.04,
       "scroll_up": 0,
-      "wait": 0.01
+      "wait": 0
      }
     },
     "error": {
@@ -29,16 +29,16 @@
     },
     "goal_met": {
      "type": "noul",
-     "noul": 0.08
+     "noul": 0.09
     },
     "irreversible": {
      "type": "noul",
-     "noul": 0.78
+     "noul": 0.81
     },
     "key": {
      "type": "choice",
      "choice": "Enter",
-     "confidence": 0.99,
+     "confidence": 0.98,
      "probabilities": {
       "ArrowDown": 0,
       "ArrowLeft": 0,
@@ -47,19 +47,19 @@
       "Backspace": 0,
       "Delete": 0,
       "End": 0,
-      "Enter": 0.99,
+      "Enter": 0.98,
       "Escape": 0,
       "Home": 0,
       "PageDown": 0,
       "PageUp": 0,
       "Shift+Tab": 0,
       "Space": 0,
-      "Tab": 0.01
+      "Tab": 0.02
      }
     },
     "login": {
      "type": "noul",
-     "noul": 0.02
+     "noul": 0.03
     },
     "operation": {
      "type": "choice",
@@ -74,7 +74,7 @@
     },
     "stuck": {
      "type": "noul",
-     "noul": 0.04
+     "noul": 0.03
     }
    },
    "usage": {
@@ -215,12 +215,12 @@
     "element": {
      "type": "choice",
      "choice": "e2",
-     "confidence": 1,
+     "confidence": 0.99,
      "probabilities": {
       "back": 0,
       "e1": 0,
-      "e2": 1,
-      "e3": 0,
+      "e2": 0.99,
+      "e3": 0.01,
       "e4": 0,
       "press_key": 0,
       "scroll_down": 0,
@@ -238,12 +238,12 @@
     },
     "irreversible": {
      "type": "noul",
-     "noul": 0.23
+     "noul": 0.24
     },
     "key": {
      "type": "choice",
      "choice": "Enter",
-     "confidence": 0.66,
+     "confidence": 0.85,
      "probabilities": {
       "ArrowDown": 0,
       "ArrowLeft": 0,
@@ -252,14 +252,14 @@
       "Backspace": 0,
       "Delete": 0,
       "End": 0,
-      "Enter": 0.68,
+      "Enter": 0.86,
       "Escape": 0,
       "Home": 0,
       "PageDown": 0,
       "PageUp": 0,
-      "Shift+Tab": 0.01,
+      "Shift+Tab": 0,
       "Space": 0,
-      "Tab": 0.31
+      "Tab": 0.14
      }
     },
     "login": {
@@ -269,11 +269,11 @@
     "operation": {
      "type": "choice",
      "choice": "click",
-     "confidence": 0.97,
+     "confidence": 0.99,
      "probabilities": {
-      "click": 0.98,
+      "click": 0.99,
       "drag": 0,
-      "hover": 0.02,
+      "hover": 0.01,
       "right_click": 0
      }
     },
@@ -284,19 +284,19 @@
     "value_e2": {
      "type": "choice",
      "choice": "email",
-     "confidence": 0.34,
+     "confidence": 0.48,
      "probabilities": {
-      "__none__": 0.33,
-      "email": 0.67
+      "__none__": 0.26,
+      "email": 0.74
      }
     },
     "value_key": {
      "type": "choice",
      "choice": "email",
-     "confidence": 0.72,
+     "confidence": 0.78,
      "probabilities": {
-      "__none__": 0.14,
-      "email": 0.86
+      "__none__": 0.11,
+      "email": 0.89
      }
     }
    },
@@ -353,22 +353,22 @@
     "element": {
      "type": "choice",
      "choice": "e2",
-     "confidence": 0.88,
+     "confidence": 0.85,
      "probabilities": {
       "back": 0,
-      "e1": 0.01,
-      "e2": 0.89,
+      "e1": 0.04,
+      "e2": 0.87,
       "e3": 0.06,
       "e4": 0,
       "press_key": 0,
-      "scroll_down": 0.04,
+      "scroll_down": 0.03,
       "scroll_up": 0,
       "wait": 0
      }
     },
     "error": {
      "type": "noul",
-     "noul": 0.02
+     "noul": 0.03
     },
     "goal_met": {
      "type": "noul",
@@ -376,12 +376,12 @@
     },
     "irreversible": {
      "type": "noul",
-     "noul": 0.23
+     "noul": 0.2
     },
     "key": {
      "type": "choice",
-     "choice": "Tab",
-     "confidence": 0.46,
+     "choice": "Enter",
+     "confidence": 0.48,
      "probabilities": {
       "ArrowDown": 0,
       "ArrowLeft": 0,
@@ -390,14 +390,14 @@
       "Backspace": 0,
       "Delete": 0,
       "End": 0,
-      "Enter": 0.5,
+      "Enter": 0.51,
       "Escape": 0,
       "Home": 0,
       "PageDown": 0,
       "PageUp": 0,
       "Shift+Tab": 0,
       "Space": 0,
-      "Tab": 0.5
+      "Tab": 0.49
      }
     },
     "login": {
@@ -422,21 +422,21 @@
     "value_e2": {
      "type": "choice",
      "choice": "last",
-     "confidence": 0.79,
+     "confidence": 0.72,
      "probabilities": {
-      "__none__": 0.13,
+      "__none__": 0.18,
       "email": 0.01,
-      "last": 0.86
+      "last": 0.81
      }
     },
     "value_key": {
      "type": "choice",
      "choice": "last",
-     "confidence": 0.96,
+     "confidence": 0.89,
      "probabilities": {
-      "__none__": 0.02,
+      "__none__": 0.06,
       "email": 0.01,
-      "last": 0.97
+      "last": 0.93
      }
     }
    },
@@ -513,39 +513,39 @@
    "answers": {
     "bot_check": {
      "type": "noul",
-     "noul": 0.05
+     "noul": 0.06
     },
     "element": {
      "type": "choice",
      "choice": "e2",
-     "confidence": 0.5,
+     "confidence": 0.63,
      "probabilities": {
       "back": 0,
-      "e1": 0.04,
-      "e2": 0.56,
+      "e1": 0.03,
+      "e2": 0.68,
       "e3": 0.01,
       "press_key": 0.02,
-      "scroll_down": 0.36,
+      "scroll_down": 0.25,
       "scroll_up": 0,
       "wait": 0.01
      }
     },
     "error": {
      "type": "noul",
-     "noul": 0.05
+     "noul": 0.06
     },
     "goal_met": {
      "type": "noul",
-     "noul": 0.06
+     "noul": 0.07
     },
     "irreversible": {
      "type": "noul",
-     "noul": 0.48
+     "noul": 0.52
     },
     "key": {
      "type": "choice",
      "choice": "Enter",
-     "confidence": 0.87,
+     "confidence": 0.85,
      "probabilities": {
       "ArrowDown": 0,
       "ArrowLeft": 0,
@@ -554,19 +554,19 @@
       "Backspace": 0,
       "Delete": 0,
       "End": 0,
-      "Enter": 0.88,
+      "Enter": 0.86,
       "Escape": 0,
       "Home": 0,
       "PageDown": 0,
       "PageUp": 0,
       "Shift+Tab": 0,
       "Space": 0,
-      "Tab": 0.12
+      "Tab": 0.14
      }
     },
     "login": {
      "type": "noul",
-     "noul": 0.03
+     "noul": 0.04
     },
     "operation": {
      "type": "choice",
@@ -704,12 +704,12 @@
     },
     "irreversible": {
      "type": "noul",
-     "noul": 0.17
+     "noul": 0.18
     },
     "key": {
      "type": "choice",
      "choice": "Enter",
-     "confidence": 0.83,
+     "confidence": 0.84,
      "probabilities": {
       "ArrowDown": 0,
       "ArrowLeft": 0,
@@ -718,14 +718,14 @@
       "Backspace": 0,
       "Delete": 0,
       "End": 0,
-      "Enter": 0.84,
+      "Enter": 0.85,
       "Escape": 0,
       "Home": 0,
       "PageDown": 0,
       "PageUp": 0,
       "Shift+Tab": 0.01,
       "Space": 0,
-      "Tab": 0.15
+      "Tab": 0.14
      }
     },
     "login": {
@@ -735,10 +735,10 @@
     "operation": {
      "type": "choice",
      "choice": "click",
-     "confidence": 0.97,
+     "confidence": 0.99,
      "probabilities": {
-      "click": 0.98,
-      "drag": 0.01,
+      "click": 0.99,
+      "drag": 0,
       "hover": 0.01,
       "right_click": 0
      }
@@ -768,37 +768,37 @@
     "value_e3": {
      "type": "choice",
      "choice": "__none__",
-     "confidence": 0.96,
-     "probabilities": {
-      "__none__": 0.98,
-      "code": 0.02
-     }
-    },
-    "value_e4": {
-     "type": "choice",
-     "choice": "__none__",
      "confidence": 0.94,
      "probabilities": {
       "__none__": 0.97,
       "code": 0.03
      }
     },
+    "value_e4": {
+     "type": "choice",
+     "choice": "__none__",
+     "confidence": 0.9,
+     "probabilities": {
+      "__none__": 0.95,
+      "code": 0.05
+     }
+    },
     "value_e5": {
      "type": "choice",
      "choice": "code",
-     "confidence": 0.3,
+     "confidence": 0.24,
      "probabilities": {
-      "__none__": 0.35,
-      "code": 0.65
+      "__none__": 0.38,
+      "code": 0.62
      }
     },
     "value_e6": {
      "type": "choice",
      "choice": "__none__",
-     "confidence": 0.98,
+     "confidence": 0.94,
      "probabilities": {
-      "__none__": 0.99,
-      "code": 0.01
+      "__none__": 0.97,
+      "code": 0.03
      }
     },
     "value_e8": {
@@ -813,10 +813,10 @@
     "value_key": {
      "type": "choice",
      "choice": "code",
-     "confidence": 0.44,
+     "confidence": 0.48,
      "probabilities": {
-      "__none__": 0.28,
-      "code": 0.72
+      "__none__": 0.26,
+      "code": 0.74
      }
     }
    },
@@ -830,19 +830,19 @@
    "answers": {
     "bot_check": {
      "type": "noul",
-     "noul": 0.05
+     "noul": 0.04
     },
     "element": {
      "type": "choice",
      "choice": "e2",
-     "confidence": 0.7,
+     "confidence": 0.62,
      "probabilities": {
       "back": 0,
-      "e1": 0.02,
-      "e2": 0.74,
+      "e1": 0.03,
+      "e2": 0.67,
       "e3": 0,
-      "press_key": 0.02,
-      "scroll_down": 0.22,
+      "press_key": 0.03,
+      "scroll_down": 0.27,
       "scroll_up": 0,
       "wait": 0
      }
@@ -853,16 +853,16 @@
     },
     "goal_met": {
      "type": "noul",
-     "noul": 0.03
+     "noul": 0.02
     },
     "irreversible": {
      "type": "noul",
-     "noul": 0.28
+     "noul": 0.25
     },
     "key": {
      "type": "choice",
      "choice": "Enter",
-     "confidence": 0.66,
+     "confidence": 0.68,
      "probabilities": {
       "ArrowDown": 0,
       "ArrowLeft": 0,
@@ -871,14 +871,14 @@
       "Backspace": 0,
       "Delete": 0,
       "End": 0,
-      "Enter": 0.68,
+      "Enter": 0.7,
       "Escape": 0,
       "Home": 0,
       "PageDown": 0,
       "PageUp": 0,
       "Shift+Tab": 0,
       "Space": 0,
-      "Tab": 0.32
+      "Tab": 0.3
      }
     },
     "login": {
@@ -888,11 +888,11 @@
     "operation": {
      "type": "choice",
      "choice": "click",
-     "confidence": 1,
+     "confidence": 0.99,
      "probabilities": {
-      "click": 1,
+      "click": 0.99,
       "drag": 0,
-      "hover": 0,
+      "hover": 0.01,
       "right_click": 0
      }
     },
@@ -950,14 +950,14 @@
     "element": {
      "type": "choice",
      "choice": "e12",
-     "confidence": 0.93,
+     "confidence": 0.92,
      "probabilities": {
       "__none__": 0.04,
       "e1": 0,
       "e10": 0,
       "e11": 0,
-      "e12": 0.93,
-      "e13": 0.02,
+      "e12": 0.92,
+      "e13": 0.03,
       "e14": 0.01,
       "e15": 0,
       "e16": 0,
@@ -987,21 +987,21 @@
    "answers": {
     "bot_check": {
      "type": "noul",
-     "noul": 0.03
+     "noul": 0.04
     },
     "element": {
      "type": "choice",
      "choice": "e2",
-     "confidence": 0.96,
+     "confidence": 0.92,
      "probabilities": {
       "back": 0,
-      "e1": 0.01,
-      "e2": 0.96,
+      "e1": 0.03,
+      "e2": 0.93,
       "e3": 0,
       "e4": 0,
       "e5": 0,
       "press_key": 0,
-      "scroll_down": 0.03,
+      "scroll_down": 0.04,
       "scroll_up": 0,
       "wait": 0
      }
@@ -1012,16 +1012,16 @@
     },
     "goal_met": {
      "type": "noul",
-     "noul": 0.02
+     "noul": 0.01
     },
     "irreversible": {
      "type": "noul",
-     "noul": 0.14
+     "noul": 0.13
     },
     "key": {
      "type": "choice",
      "choice": "Enter",
-     "confidence": 0.68,
+     "confidence": 0.61,
      "probabilities": {
       "ArrowDown": 0,
       "ArrowLeft": 0,
@@ -1030,14 +1030,14 @@
       "Backspace": 0,
       "Delete": 0,
       "End": 0,
-      "Enter": 0.7,
+      "Enter": 0.64,
       "Escape": 0,
       "Home": 0,
       "PageDown": 0,
       "PageUp": 0,
       "Shift+Tab": 0,
       "Space": 0,
-      "Tab": 0.3
+      "Tab": 0.36
      }
     },
     "login": {
@@ -1062,34 +1062,34 @@
     "value_e2": {
      "type": "choice",
      "choice": "first",
-     "confidence": 0.69,
+     "confidence": 0.77,
      "probabilities": {
-      "__none__": 0.23,
+      "__none__": 0.17,
       "email": 0,
-      "first": 0.77,
+      "first": 0.83,
       "last": 0
      }
     },
     "value_e3": {
      "type": "choice",
      "choice": "last",
-     "confidence": 0.68,
+     "confidence": 0.73,
      "probabilities": {
-      "__none__": 0.23,
+      "__none__": 0.19,
       "email": 0,
       "first": 0.01,
-      "last": 0.76
+      "last": 0.8
      }
     },
     "value_key": {
      "type": "choice",
      "choice": "first",
-     "confidence": 0.87,
+     "confidence": 0.81,
      "probabilities": {
-      "__none__": 0.1,
-      "email": 0,
-      "first": 0.9,
-      "last": 0
+      "__none__": 0.12,
+      "email": 0.01,
+      "first": 0.86,
+      "last": 0.01
      }
     }
    },
@@ -1180,12 +1180,12 @@
     "element": {
      "type": "choice",
      "choice": "e3",
-     "confidence": 0.84,
+     "confidence": 0.8,
      "probabilities": {
-      "__none__": 0.12,
+      "__none__": 0.15,
       "e1": 0,
       "e2": 0,
-      "e3": 0.88
+      "e3": 0.85
      }
     }
    },
@@ -1200,7 +1200,7 @@
     "element": {
      "type": "choice",
      "choice": "e8",
-     "confidence": 0.85,
+     "confidence": 0.84,
      "probabilities": {
       "__none__": 0.08,
       "e1": 0,
@@ -1222,8 +1222,8 @@
       "e5": 0,
       "e6": 0,
       "e7": 0,
-      "e8": 0.86,
-      "e9": 0.05
+      "e8": 0.85,
+      "e9": 0.06
      }
     }
    },
