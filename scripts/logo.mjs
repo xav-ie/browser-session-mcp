@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // Draws the logo, a turtle whose shell is a browser tab, and the repo's social preview from it.
-// Colors come from the takeover UI (docs/diagrams/palette.json). Writes:
-//   docs/logo/logo.svg            the turtle on its circle
-//   docs/logo/social-preview.svg  1280x640, for the repo's social preview image
-//   frontend/public/favicon.svg   the takeover page's favicon, the same logo
+// Colors come from the takeover UI (docs/diagrams/palette.json). Like the diagrams, the logo
+// comes light and dark. Writes:
+//   docs/logo/logo.svg            the turtle on its circle, light
+//   docs/logo/logo-dark.svg       the same, dark
+//   docs/logo/social-preview.svg  1280x640, for the repo's social preview image, dark
+//   frontend/public/favicon.svg   the takeover page's favicon, the dark logo
 // Run from anywhere: node scripts/logo.mjs
 // CI runs it and fails if anything it writes differs from what's committed.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -11,10 +13,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
-const { dark } = JSON.parse(readFileSync(path.join(root, "docs/diagrams/palette.json"), "utf8"));
+const { light, dark } = JSON.parse(readFileSync(path.join(root, "docs/diagrams/palette.json"), "utf8"));
 const DIR = "docs/logo";
-const BG = dark.surface;
-const FG = dark.key;
 const f = (v) => +v.toFixed(1);
 const bez = (p0, p1, p2, t) => [0, 1].map((i) => (1 - t) ** 2 * p0[i] + 2 * t * (1 - t) * p1[i] + t * t * p2[i]);
 
@@ -63,22 +63,23 @@ const A = side(ta);
 const B = [C[0] + d, BASE - W];
 const fillet = `M${f(A[0] - 4)} ${f(A[1])} L${f(C[0] - 12)} ${f(C[1] + 12)} L${f(B[0])} ${f(B[1] + 4)} L${f(B[0])} ${f(B[1])} Q${f(C[0])} ${f(C[1])} ${f(A[0])} ${f(A[1])} Z`;
 // Thick legs under the shell.
-const legs = [128, 318]
-  .map((x) => `<rect x="${f(T([x, 0])[0])}" y="${BASE - 14}" width="${f(60 * S + 6)}" height="${f(50 * S + 10)}" rx="${f(20 * S + 2)}" fill="${FG}"/>`)
-  .join("");
+const legs = (FG) =>
+  [128, 318]
+    .map((x) => `<rect x="${f(T([x, 0])[0])}" y="${BASE - 14}" width="${f(60 * S + 6)}" height="${f(50 * S + 10)}" rx="${f(20 * S + 2)}" fill="${FG}"/>`)
+    .join("");
 // The eye, and a side profile smile that cuts out through the front of the head.
 const k = R / 34;
 const P = (dx, dy) => `${f(hx + dx * k)} ${f(headY + dy * k)}`;
-const face =
+const face = (BG) =>
   `<circle cx="${f(hx + 8 * k)}" cy="${f(headY - 12 * k)}" r="${f(7 * k)}" fill="${BG}"/>` +
   `<path d="M${P(12, 13.5)} Q${P(26, 22.5)} ${P(40, 2.5)}" fill="none" stroke="${BG}" stroke-width="${f(6 * k)}" stroke-linecap="round"/>`;
-const turtle =
-  legs +
+const turtle = ({ BG, FG }) =>
+  legs(FG) +
   `<path d="${shellPath}" fill="${FG}" transform="translate(${f(O[0] * (1 - S))} ${f(O[1] * (1 - S))}) scale(${S})"/>` +
   `<path d="${neck}" fill="none" stroke="${FG}" stroke-width="${W}" stroke-linecap="round"/>` +
   `<path d="${fillet}" fill="${FG}"/>` +
   `<circle cx="${f(hx)}" cy="${f(headY)}" r="${R}" fill="${FG}"/>` +
-  face;
+  face(BG);
 
 // The turtle on its circle, scaled up and centered on its extent (in a 512 square).
 const left = T([54, 0])[0];
@@ -86,15 +87,21 @@ const right = hx + R;
 const top = Math.min(hy - R, T([0, 170])[1]);
 const bottom = BASE - 14 + 50 * S + 10;
 const z = Math.min(1.08, 410 / (right - left));
-const onCircle = (size) =>
+// The turtle in the palette's key color, on its surface (dark) or a tint of its lines (light,
+// as white would vanish into a light page).
+const LIGHT = { BG: light.line, FG: light.key };
+const DARK = { BG: dark.surface, FG: dark.key };
+const onCircle = (size, colors) =>
   `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="${size}" height="${size}">` +
-  `<circle cx="256" cy="256" r="256" fill="${BG}"/>` +
-  `<g transform="translate(${f(256 - (z * (left + right)) / 2)} ${f(256 - (z * (top + bottom)) / 2)}) scale(${f(z)})">${turtle}</g></svg>`;
+  `<circle cx="256" cy="256" r="256" fill="${colors.BG}"/>` +
+  `<g transform="translate(${f(256 - (z * (left + right)) / 2)} ${f(256 - (z * (top + bottom)) / 2)}) scale(${f(z)})">${turtle(colors)}</g></svg>`;
 
 // --- write ------------------------------------------------------------------------------
 mkdirSync(path.join(root, DIR), { recursive: true });
-const logo = onCircle(512).replace("<svg ", `<svg role="img" aria-label="browser-session-mcp logo: a turtle whose shell is a browser tab" `);
-writeFileSync(path.join(root, DIR, "logo.svg"), logo + "\n");
+const labelled = (svg) => svg.replace("<svg ", `<svg role="img" aria-label="browser-session-mcp logo: a turtle whose shell is a browser tab" `);
+const logo = labelled(onCircle(512, DARK));
+writeFileSync(path.join(root, DIR, "logo.svg"), labelled(onCircle(512, LIGHT)) + "\n");
+writeFileSync(path.join(root, DIR, "logo-dark.svg"), logo + "\n");
 mkdirSync(path.join(root, "frontend/public"), { recursive: true });
 writeFileSync(path.join(root, "frontend/public/favicon.svg"), logo + "\n");
 
@@ -102,11 +109,11 @@ writeFileSync(path.join(root, "frontend/public/favicon.svg"), logo + "\n");
 const FONT = `-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif`;
 const social = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640">
 <rect width="1280" height="640" fill="${dark.bg}"/>
-<svg x="96" y="160" width="320" height="320" viewBox="0 0 512 512">${onCircle(512).replace(/^<svg[^>]*>|<\/svg>$/g, "")}</svg>
+<svg x="96" y="160" width="320" height="320" viewBox="0 0 512 512">${onCircle(512, DARK).replace(/^<svg[^>]*>|<\/svg>$/g, "")}</svg>
 <text x="480" y="300" font-family="${FONT}" font-size="64" font-weight="700" fill="${dark.text}">browser-session-mcp</text>
 <text x="480" y="360" font-family="${FONT}" font-size="30" fill="${dark.muted}">Isolated, long-lived Chrome sessions for AI agents,</text>
 <text x="480" y="402" font-family="${FONT}" font-size="30" fill="${dark.muted}">with human login handoff and anti-bot stealth.</text>
 </svg>
 `;
 writeFileSync(path.join(root, DIR, "social-preview.svg"), social);
-console.log(`Wrote ${DIR}/logo.svg, ${DIR}/social-preview.svg and frontend/public/favicon.svg`);
+console.log(`Wrote ${DIR}/logo.svg, ${DIR}/logo-dark.svg, ${DIR}/social-preview.svg and frontend/public/favicon.svg`);
