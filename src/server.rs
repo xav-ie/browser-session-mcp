@@ -106,7 +106,7 @@ impl ServerHandler for BrowserSessionServer {
                     return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                         "A person has the takeover page open and control of this session, so calls \
                          that act on it are paused until they hand control back. take_screenshot, \
-                         take_snapshot and list_pages still work; close_browser_session waits too. \
+                         take_snapshot and list_pages still work; close_browser_session fails too. \
                          Wait with await_human_takeover(token=\"{token}\")."
                     ))])
                     .into());
@@ -169,7 +169,7 @@ const UNLOCKED_TOOLS: &[&str] = &[
 ];
 
 /// Tools that run on a session while a person has it through a takeover
-/// page: looks that change nothing on the page. Closing waits like any other
+/// page: looks that change nothing on the page. Closing is held like any other
 /// act, so the session is never pulled out from under the person.
 const DURING_TAKEOVER: &[&str] = &["take_screenshot", "take_snapshot", "list_pages"];
 
@@ -7902,7 +7902,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "request_human_takeover",
-            "Get a human takeover link (URL) for the session's active page, so a person can log in themselves (passwords/passkeys the agent must not see).\nUse it only when a login needs a person; for a site you've logged into before, try load_browser_state first. Show the returned url to the user first, and keep the token for await_human_takeover. Does NOT block. The person starts in control: while they have the page open, calls that act on the session (navigate, click, type, evaluate, wait_for and the like) fail until they hand control back, but take_screenshot, take_snapshot, list_pages and the log tools still work; close_browser_session waits too, and once it can run it ends the takeover. Until someone opens the link, and once its page is closed, nothing is held. After they hand back, the link stays open for them to watch you work, and they can take control again, which holds your calls the same way. After showing the URL, run await_human_takeover in a background task (subagent or job), since the human may take many minutes; with no background task, end your turn and call it once the user says they're done. The URL is a bearer credential that gives live control of the tab until `ttlMinutes` passes, so share it only with the intended person. Fails if TAKEOVER_BASE_URL isn't configured on the server.",
+            "Get a human takeover link (URL) for the session's active page, so a person can log in themselves (passwords/passkeys the agent must not see).\nUse it only when a login needs a person; for a site you've logged into before, try load_browser_state first. Show the returned url to the user first, and keep the token for await_human_takeover. Does NOT block. The person starts in control: while they have the page open, calls that act on the session (navigate, click, type, evaluate, wait_for and the like) fail until they hand control back, but take_screenshot, take_snapshot, list_pages and the log tools still work; close_browser_session fails too, and once the page is closed it ends the takeover. Until someone opens the link, and once its page is closed, nothing is held. After they hand back, the link stays open for them to watch you work, and they can take control again, which holds your calls the same way. After showing the URL, run await_human_takeover in a background task (subagent or job), since the human may take many minutes; with no background task, end your turn and call it once the user says they're done. The URL is a bearer credential that gives live control of the tab until `ttlMinutes` passes, so share it only with the intended person. Fails if TAKEOVER_BASE_URL isn't configured on the server.",
             object_schema(
                 &[
                     session_id,

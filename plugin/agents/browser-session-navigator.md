@@ -298,8 +298,8 @@ When a flow needs credentials you must not handle (passwords, passkeys, 2FA),
    While they have the page open, calls that act on the session fail with
    "takeover page open"; `take_screenshot`, `take_snapshot`, `list_pages` and
    the log tools still work, and each poll returns the page's `url` and
-   `title`. `close_browser_session` waits while the page is open too;
-   otherwise it ends the link. If you were told to return instead of waiting,
+   `title`. `close_browser_session` fails the same way while the page is
+   open; once it's closed, closing ends the link. If you were told to return instead of waiting,
    say so, and when you're resumed confirm with one short
    `await_human_takeover` before acting. If it isn't completed, ask the user
    to press Hand back rather than proceeding.
