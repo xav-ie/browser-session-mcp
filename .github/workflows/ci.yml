@@ -126,7 +126,9 @@ jobs:
         id: nix
         with:
           push-token: ${{ secrets.ATTIC_TOKEN }}
-          deps: .#packages.x86_64-linux.browser-session-mcp-ci.cargoArtifacts
+          deps: >-
+            .#packages.x86_64-linux.browser-session-mcp-ci.cargoArtifacts
+            .#packages.x86_64-linux.browser-session-mcp-ci.frontend.pnpmDeps
       # Everything builds the fast `ci` profile. Only the release PR also builds
       # the optimized package and the static musl release, so a broken release
       # build shows up before the tag; release.yml builds those again itself.
@@ -282,7 +284,9 @@ jobs:
         id: nix
         with:
           push-token: ${{ secrets.ATTIC_TOKEN }}
-          deps: .#packages.aarch64-darwin.browser-session-mcp-ci.cargoArtifacts
+          deps: >-
+            .#packages.aarch64-darwin.browser-session-mcp-ci.cargoArtifacts
+            .#packages.aarch64-darwin.browser-session-mcp-ci.frontend.pnpmDeps
       # As on Linux: the `ci` profile, plus the shipped builds on the release PR.
       - env:
           FULL: ${{ github.head_ref == 'release' }}
