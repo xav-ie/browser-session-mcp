@@ -3,6 +3,7 @@ description: >
   Install Nix, wire our public binary cache as a substituter (pulls on every
   event, no token needed), and push newly-built paths back — but only on trusted
   pushes to main or a release tag, so the token never reaches the PR path.
+  Optionally restore one derivation's closure from GitHub's Actions cache first.
 
 inputs:
   push-token:
@@ -11,6 +12,24 @@ inputs:
       the push step, which is itself gated to trusted refs — so it's safely
       empty/unused on PRs.
     default: ""
+  deps:
+    description: >
+      Flake attribute of the Rust dependency artifact (crane's cargoArtifacts)
+      to restore from GitHub's Actions cache, which sits beside the runners and
+      so beats the binary cache's home uplink. Save it after the build with
+      ./.github/actions/nix-deps-save. Empty skips both.
+    default: ""
+
+outputs:
+  deps-path:
+    description: Store path of the deps artifact.
+    value: ${{ steps.deps.outputs.path }}
+  deps-key:
+    description: Actions cache key holding its closure.
+    value: ${{ steps.deps.outputs.key }}
+  deps-hit:
+    description: '"true" when the closure came from the Actions cache.'
+    value: ${{ steps.restore.outputs.cache-hit }}
 
 runs:
   using: composite
@@ -21,6 +40,34 @@ runs:
         extra-conf: |
           extra-substituters = https://cache.lalala.casa/browser-session-mcp
           extra-trusted-public-keys = browser-session-mcp:4f8gtvt2/RI9gGFU3zAvDhMJO7jwNv3t06fy7ayaV3M=
+
+    # The key is the artifact's store path, which hashes everything it's built
+    # from (Cargo.lock, the Cargo profile, the toolchain), so an entry is only
+    # ever restored for exactly the derivation it holds.
+    - id: deps
+      if: inputs.deps != ''
+      shell: bash
+      env:
+        DEPS: ${{ inputs.deps }}
+      run: |
+        path=$(nix eval --raw "$DEPS.outPath")
+        echo "path=$path" >>"$GITHUB_OUTPUT"
+        echo "key=nix-deps-${path#/nix/store/}" >>"$GITHUB_OUTPUT"
+    - id: restore
+      if: inputs.deps != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/nix-deps
+        key: ${{ steps.deps.outputs.key }}
+    # As root, since only a trusted user may import unsigned paths. Entries are
+    # only written by this repo's own CI runs (see nix-deps-save), and a pull
+    # request's entries are visible to that pull request alone.
+    - if: steps.restore.outputs.cache-hit == 'true'
+      name: Import the deps from the Actions cache
+      shell: bash
+      env:
+        DEPS_PATH: ${{ steps.deps.outputs.path }}
+      run: sudo "$(command -v nix)" copy --no-check-sigs --from "file://$RUNNER_TEMP/nix-deps" "$DEPS_PATH"
 
     # Push only on trusted pushes to main or a release tag — never on PRs or
     # manual dispatch — so the token is absent from every untrusted path.

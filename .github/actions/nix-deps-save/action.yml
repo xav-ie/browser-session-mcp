@@ -1,0 +1,35 @@
+name: Save the deps closure
+description: >
+  After a build, save the closure of the deps artifact that nix-cache looked up
+  but missed to GitHub's Actions cache, so the next run restores it from there.
+
+inputs:
+  path:
+    description: nix-cache's deps-path output.
+    required: true
+  key:
+    description: nix-cache's deps-key output.
+    required: true
+  hit:
+    description: nix-cache's deps-hit output; a hit has nothing to save.
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    # A push to main saves to main's scope, which every pull request reads. A
+    # pull request saves to its own scope, read by that pull request alone, so
+    # one that changes the deps (a Cargo.lock bump, the Cargo profile) rebuilds
+    # them once rather than on every push. Entries are about 150 MB; GitHub
+    # evicts those unused for a week, and the oldest past 10 GB.
+    - if: inputs.hit != 'true'
+      name: Export the deps closure
+      shell: bash
+      env:
+        DEPS_PATH: ${{ inputs.path }}
+      run: nix copy --to "file://$RUNNER_TEMP/nix-deps?compression=zstd" "$DEPS_PATH"
+    - if: inputs.hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/nix-deps
+        key: ${{ inputs.key }}

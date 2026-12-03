@@ -123,8 +123,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/nix-cache
+        id: nix
         with:
           push-token: ${{ secrets.ATTIC_TOKEN }}
+          deps: .#packages.x86_64-linux.browser-session-mcp-ci.cargoArtifacts
       # Everything builds the fast `ci` profile. Only the release PR also builds
       # the optimized package and the static musl release, so a broken release
       # build shows up before the tag; release.yml builds those again itself.
@@ -143,6 +145,11 @@ jobs:
             targets+=(".#checks.x86_64-linux.build" ".#packages.x86_64-linux.release")
           fi
           nix build -L "${targets[@]}"
+      - uses: ./.github/actions/nix-deps-save
+        with:
+          path: ${{ steps.nix.outputs.deps-path }}
+          key: ${{ steps.nix.outputs.deps-key }}
+          hit: ${{ steps.nix.outputs.deps-hit }}
       # Hand nixos-test the package it boots (71 MiB with its runtime closure),
       # so it doesn't compile it again. Pull requests never push to the binary
       # cache, so this is the only way it reaches that job there.
@@ -270,8 +277,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/nix-cache
+        id: nix
         with:
           push-token: ${{ secrets.ATTIC_TOKEN }}
+          deps: .#packages.aarch64-darwin.browser-session-mcp-ci.cargoArtifacts
       # As on Linux: the `ci` profile, plus the shipped builds on the release PR.
       - env:
           FULL: ${{ github.head_ref == 'release' }}
@@ -281,6 +290,11 @@ jobs:
             targets+=(".#packages.aarch64-darwin.default" ".#packages.aarch64-darwin.release")
           fi
           nix build -L "${targets[@]}"
+      - uses: ./.github/actions/nix-deps-save
+        with:
+          path: ${{ steps.nix.outputs.deps-path }}
+          key: ${{ steps.nix.outputs.deps-key }}
+          hit: ${{ steps.nix.outputs.deps-hit }}
 
   # The check main's ruleset requires: it passes when every job above passed or
   # was skipped as unrelated to the change, so a docs-only PR isn't left waiting
