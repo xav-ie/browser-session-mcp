@@ -5,6 +5,7 @@
 // daemon also serves this page and the /claim and /done endpoints.
 
 import { copyHook } from "./copy-hook.js";
+import { loginPage } from "./login-page.js";
 
 // Token comes from the URL (/takeover/<token>) — no server-side templating.
 const TOKEN =
@@ -191,8 +192,8 @@ function setView(zoom: number, x: number, y: number) {
 
 // --- vault relay ----------------------------------------------------------
 // Values only ever reach the page as typed input (Input.insertText and key
-// events). Scripts run in the page (loginPage) find, focus and locate fields
-// and buttons; they never carry a value.
+// events). Scripts run in the page (loginPage, login-page.js) find, focus and
+// locate fields and buttons; they never carry a value.
 
 type VaultKind = "user" | "pass" | "otp";
 const VAULT_IDS: Record<VaultKind, string> = {
@@ -207,278 +208,6 @@ const KIND_NAME: Record<VaultKind, string> = {
 };
 const vaultValue = (kind: VaultKind) =>
   (document.getElementById(VAULT_IDS[kind]) as HTMLInputElement).value;
-
-// Runs inside the remote page (stringified into Runtime.evaluate), so it must
-// stay self-contained: no imports, no outside names. `op` is one of:
-//   reset         forget the fields filled by an earlier run
-//   scan          the login step showing: each kind's field as "empty",
-//                 "full" or "locked" (disabled or read-only) or absent; the
-//                 submit button's state ("ready", "busy", "captcha" or
-//                 "none"); any error the page shows; and a signature that
-//                 changes when the page moves on (new address, different
-//                 fields, or the filled fields gone)
-//   fill <kind>   focus, select and remember that field; true if it can take text
-//   submit <kind> the button that submits that field's step: its center
-//                 { x, y } in viewport pixels once it's ready, else
-//                 { wait: "busy" | "captcha" }, or null if there is none
-//   stop          whether the focused element is worth stopping a Tab on: a
-//                 text field, a submit button, or a frame we can't see into
-function loginPage(op: string, kind?: string): unknown {
-  const OTP_RE =
-    /one.?time|otp|totp|2fa|mfa|two.?factor|verification|security.?code|auth\w*.?code|passcode|^code$/i;
-  const USER_RE =
-    /user|e-?mail|login|account|identifier|phone|online.?id|^id$/i;
-  const SUBMIT_RE =
-    /^\s*(log\s*-?\s*(in|on)|sign\s*-?\s*(in|on)|continue|next|submit|verify|confirm|done|ok|go)\b/i;
-  const NOT_SUBMIT_RE =
-    /\bwith\b|google|apple|facebook|microsoft|github|passkey|sso|sign\s*-?\s*up|register|create|forgot|reset|cancel|back/i;
-  const BUSY_TEXT_RE =
-    /^\s*(loading|please wait|signing|logging|verifying|checking|submitting)/i;
-  const SPINNER_RE =
-    /^(spinner|loader|loading|spin|animate-spin|[\w-]*-spinner|spinner-[\w-]*)$/i;
-  const BUSY_CLASS_RE = /^(is-)?(loading|busy|disabled|submitting)$/i;
-  const CAPTCHA =
-    "[name=cf-turnstile-response], [name=g-recaptcha-response], [name=h-captcha-response]";
-  const TEXT_TYPES = ["", "text", "email", "tel", "number", "password", "url"];
-  const MARK = Symbol.for("browser-session.autofill");
-  const w = window as any;
-  if (op === "reset") {
-    w[MARK] = [];
-    return true;
-  }
-  const marks: WeakRef<Element>[] = (w[MARK] ||= []);
-
-  // Elements in document order, through open shadow roots.
-  const all = (sel: string): Element[] => {
-    const out: Element[] = [];
-    const walk = (root: Document | ShadowRoot) => {
-      root.querySelectorAll("*").forEach((el) => {
-        if (el.matches(sel)) out.push(el);
-        if (el.shadowRoot) walk(el.shadowRoot);
-      });
-    };
-    walk(document);
-    return out;
-  };
-  const visible = (el: Element) => {
-    const r = el.getBoundingClientRect();
-    const s = getComputedStyle(el);
-    return (
-      r.width > 2 &&
-      r.height > 2 &&
-      s.visibility !== "hidden" &&
-      s.display !== "none" &&
-      Number(s.opacity) > 0.05
-    );
-  };
-  const classes = (el: Element) =>
-    (el.getAttribute("class") || "").split(/\s+/).filter(Boolean);
-  const hint = (el: Element) => {
-    const i = el as HTMLInputElement;
-    const labels = Array.from(i.labels || [])
-      .map((l) => l.textContent)
-      .join(" ");
-    return [
-      i.name,
-      i.id,
-      i.placeholder,
-      el.getAttribute("aria-label"),
-      i.autocomplete,
-      labels,
-    ]
-      .join(" ")
-      .trim();
-  };
-  const textInput = (el: Element) =>
-    el.tagName === "TEXTAREA" ||
-    (el.tagName === "INPUT" &&
-      TEXT_TYPES.includes((el.getAttribute("type") || "").toLowerCase()));
-  const locked = (el: Element) =>
-    (el as HTMLInputElement).disabled || (el as HTMLInputElement).readOnly;
-  const textField = (el: Element) => textInput(el) && !locked(el);
-  const label = (el: Element) =>
-    ((el as HTMLInputElement).value && el.tagName === "INPUT"
-      ? (el as HTMLInputElement).value
-      : el.textContent || el.getAttribute("aria-label") || ""
-    ).trim();
-  // A button that submits, whether or not it's usable yet.
-  const isSubmit = (el: Element) => {
-    if (!visible(el)) return false;
-    const text = label(el);
-    if (NOT_SUBMIT_RE.test(text)) return false;
-    const type = (el.getAttribute("type") || "").toLowerCase();
-    const formSubmit =
-      (el.tagName === "BUTTON" && (type === "" || type === "submit")) ||
-      (el.tagName === "INPUT" && (type === "submit" || type === "image"));
-    return (
-      (formSubmit && !!(el as HTMLButtonElement).form) ||
-      SUBMIT_RE.test(text) ||
-      BUSY_TEXT_RE.test(text)
-    );
-  };
-  // Disabled, marked busy, showing a spinner or a "Signing in…" label: a
-  // click now would be lost.
-  const busy = (b: Element) =>
-    (b as HTMLButtonElement).disabled ||
-    b.getAttribute("aria-disabled") === "true" ||
-    !!b.closest("[aria-busy=true]") ||
-    getComputedStyle(b).pointerEvents === "none" ||
-    classes(b).some((c) => BUSY_CLASS_RE.test(c)) ||
-    BUSY_TEXT_RE.test(label(b)) ||
-    Array.from(b.querySelectorAll("*")).some(
-      (d) =>
-        (d.getAttribute("role") === "progressbar" ||
-          classes(d).some((c) => SPINNER_RE.test(c))) &&
-        visible(d),
-    );
-
-  const fields = all("input, textarea").filter(
-    (el) => textInput(el) && visible(el),
-  );
-  const isOtp = (el: Element) =>
-    (el as HTMLInputElement).autocomplete === "one-time-code" ||
-    OTP_RE.test(hint(el)) ||
-    // Split code boxes: one digit each.
-    (el as HTMLInputElement).maxLength === 1;
-  const find = (k: string | null | undefined) => {
-    const pass = fields.find(
-      (el) => (el as HTMLInputElement).type === "password" && !isOtp(el),
-    ) as HTMLInputElement | undefined;
-    if (k === "pass") return pass;
-    if (k === "otp")
-      return fields.find(
-        (el) => isOtp(el) && el.getAttribute("type") !== "password",
-      ) as HTMLInputElement | undefined;
-    if (k !== "user") return undefined;
-    const users = fields.filter(
-      (el) =>
-        (el as HTMLInputElement).type !== "password" &&
-        el.tagName === "INPUT" &&
-        !isOtp(el) &&
-        !/search/i.test(hint(el)),
-    ) as HTMLInputElement[];
-    const named = users.find(
-      (el) =>
-        /username|email/.test(el.autocomplete) ||
-        el.type === "email" ||
-        USER_RE.test(hint(el)),
-    );
-    if (named) return named;
-    // Otherwise the text field just before the password one.
-    if (pass) {
-      const before = users.filter(
-        (el) =>
-          el.compareDocumentPosition(pass) & Node.DOCUMENT_POSITION_FOLLOWING,
-      );
-      return before[before.length - 1];
-    }
-    return undefined;
-  };
-
-  const submitButton = (anchor: HTMLInputElement | undefined) => {
-    const form = anchor?.form;
-    const inForm = form
-      ? all("button, input[type=submit], input[type=image]").filter(
-          (el) => (el as HTMLButtonElement).form === form && isSubmit(el),
-        )
-      : [];
-    return (
-      inForm.find(
-        (el) => SUBMIT_RE.test(label(el)) || BUSY_TEXT_RE.test(label(el)),
-      ) ||
-      inForm[0] ||
-      all("button, [role=button], input[type=button], input[type=submit]").find(
-        (el) =>
-          isSubmit(el) &&
-          (SUBMIT_RE.test(label(el)) || BUSY_TEXT_RE.test(label(el))),
-      )
-    );
-  };
-  // A captcha whose answer isn't in yet, in the form or on the page.
-  const captchaPending = (anchor: HTMLInputElement | undefined) =>
-    Array.from((anchor?.form || document).querySelectorAll(CAPTCHA)).some(
-      (el) => !(el as HTMLInputElement).value,
-    );
-  const buttonState = (anchor: HTMLInputElement | undefined) => {
-    const btn = submitButton(anchor);
-    if (!btn) return "none";
-    if (busy(btn)) return "busy";
-    if (captchaPending(anchor)) return "captcha";
-    return "ready";
-  };
-  const errorText = () => {
-    const texts: string[] = [];
-    for (const el of all(
-      "[role=alert], [aria-live=assertive], [aria-invalid=true]",
-    )) {
-      let t = "";
-      if (el.getAttribute("aria-invalid") === "true") {
-        const ids = (el.getAttribute("aria-describedby") || "").split(/\s+/);
-        t = ids
-          .map((id) => (id && document.getElementById(id)?.textContent) || "")
-          .join(" ");
-        if (!t.trim()) t = "a field was marked invalid";
-      } else if (visible(el)) t = el.textContent || "";
-      t = t.replace(/\s+/g, " ").trim();
-      if (t && t.length < 200 && !BUSY_TEXT_RE.test(t)) texts.push(t);
-    }
-    return texts.join(" · ").slice(0, 160);
-  };
-  const state = (el: HTMLInputElement | undefined) =>
-    !el ? undefined : locked(el) ? "locked" : el.value ? "full" : "empty";
-
-  if (op === "scan") {
-    const f = { user: find("user"), pass: find("pass"), otp: find("otp") };
-    const anchor = f.otp || f.pass || f.user;
-    const alive = marks.filter((r) => {
-      const e = r.deref();
-      return e && e.isConnected && visible(e);
-    }).length;
-    return {
-      user: state(f.user),
-      pass: state(f.pass),
-      otp: state(f.otp),
-      button: buttonState(anchor),
-      error: errorText(),
-      sig: [location.href, !!f.user, !!f.pass, !!f.otp, alive].join("|"),
-    };
-  }
-
-  if (op === "fill") {
-    const el = find(kind);
-    if (!el || locked(el)) return false;
-    el.scrollIntoView({ block: "center" });
-    el.focus();
-    try {
-      el.select();
-    } catch {
-      // Not every input type supports a selection.
-    }
-    if (!marks.some((r) => r.deref() === el)) marks.push(new WeakRef(el));
-    return true;
-  }
-
-  if (op === "submit") {
-    const anchor = find(kind);
-    const btn = submitButton(anchor);
-    if (!btn) return null;
-    if (busy(btn)) return { wait: "busy" };
-    if (captchaPending(anchor)) return { wait: "captcha" };
-    btn.scrollIntoView({ block: "center" });
-    const r = btn.getBoundingClientRect();
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-  }
-
-  if (op === "stop") {
-    let a = document.activeElement;
-    while (a && a.shadowRoot && a.shadowRoot.activeElement)
-      a = a.shadowRoot.activeElement;
-    if (!a || a === document.body) return false;
-    if (a.tagName === "IFRAME" || a.tagName === "SELECT") return true;
-    return textField(a) || (isSubmit(a) && !busy(a));
-  }
-  return undefined;
-}
 
 // Run loginPage in the tab and return its value; undefined when the page is
 // mid-navigation, the script threw, or no answer came within 3 s.
@@ -801,6 +530,84 @@ autoBtn.addEventListener("click", (e) => {
   autofill();
 });
 
+// A login field already focused in the tab (when this page connects, when the
+// person takes control again, after the tab loads a page) opens the vault at
+// that kind's box, so a password manager can fill it right away. Only looks:
+// nothing is typed or changed in the page. Once the person closes the vault,
+// the same field doesn't open it again.
+const vaultEl = document.getElementById("vault") as HTMLElement;
+const declined = new Set<string>();
+let offeredFor: string | null = null; // the field the open vault is for
+async function offerVault() {
+  if (!control || ended || autoBtn.getAttribute("aria-busy") === "true") return;
+  let f: { kind: VaultKind; key: string; rect: any } | null | undefined;
+  try {
+    f = await inPage("focused");
+  } catch {
+    return; // not connected
+  }
+  if (!f || !control || ended) return;
+  if (vaultEl.matches(":popover-open")) {
+    offeredFor = f.key;
+    return;
+  }
+  if (declined.has(f.key)) return;
+  offeredFor = f.key;
+  vaultEl.showPopover();
+  clearField(f.rect);
+  document.getElementById(VAULT_IDS[f.kind])?.focus({ preventScroll: true });
+}
+// The vault keeps its usual place unless it would cover the field it was
+// opened for (a field near the bottom on a phone, say); then it moves to the
+// other end of the screencast.
+function clearField(r: {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}) {
+  const c = canvas.getBoundingClientRect();
+  const w = (lastMeta && lastMeta.deviceWidth) || canvas.width;
+  const h = (lastMeta && lastMeta.deviceHeight) || canvas.height;
+  const offTop = (lastMeta && lastMeta.offsetTop) || 0;
+  const sx = c.width / w;
+  const sy = c.height / h;
+  const field = {
+    left: c.left + r.x * sx,
+    right: c.left + (r.x + r.width) * sx,
+    top: c.top + (r.y + offTop) * sy,
+    bottom: c.top + (r.y + offTop + r.height) * sy,
+  };
+  const p = vaultEl.getBoundingClientRect();
+  if (
+    p.right <= field.left ||
+    p.left >= field.right ||
+    p.bottom <= field.top ||
+    p.top >= field.bottom
+  )
+    return;
+  const area = wrapEl.getBoundingClientRect();
+  if (p.top > area.top + area.height / 2) {
+    vaultEl.style.top = area.top + 6 + "px";
+    vaultEl.style.bottom = "auto";
+  } else {
+    vaultEl.style.top = "auto";
+    vaultEl.style.bottom = innerHeight - area.bottom + 6 + "px";
+  }
+}
+vaultEl.addEventListener("toggle", (e) => {
+  if ((e as ToggleEvent).newState === "open") return;
+  // Closed by the person, not by watching or the link ending: keys go back
+  // to the page, which had them before the vault took focus.
+  if (offeredFor && control && !ended) {
+    declined.add(offeredFor);
+    const a = document.activeElement;
+    if (!a || a === document.body || vaultEl.contains(a)) canvas.focus();
+  }
+  offeredFor = null;
+  vaultEl.style.top = vaultEl.style.bottom = "";
+});
+
 // --- tabs -----------------------------------------------------------------
 const tabWsUrl = (targetId: string) => wsBase + "/devtools/page/" + targetId;
 
@@ -980,6 +787,11 @@ function onMessage(ev: MessageEvent) {
     refreshNav();
     return;
   }
+  // Give a page's own script a moment to focus its first field.
+  if (msg.method === "Page.loadEventFired") {
+    setTimeout(offerVault, 500);
+    return;
+  }
   if (
     msg.method === "Target.targetCreated" ||
     msg.method === "Target.targetInfoChanged" ||
@@ -1012,6 +824,7 @@ function connect(wsUrl: string) {
     refreshNav();
     canvas.focus();
     refreshTabs();
+    offerVault();
   };
   const sock = ws;
   // Switching tabs or the link ending drops `ws` first, so only an unexpected
@@ -1482,6 +1295,7 @@ function setControl(c: boolean) {
     focusTab();
     addHookScript();
     canvas.focus();
+    offerVault();
   }
   if (changed)
     setStatus(

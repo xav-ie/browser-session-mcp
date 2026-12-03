@@ -25,6 +25,7 @@ import { networkInterfaces } from "node:os";
 import { connect, mcpBin, stateDir } from "../mcp.mjs";
 import { startJevStandIn } from "./jev-answers.mjs";
 import { copyHook } from "../../frontend/src/lib/copy-hook.js";
+import { loginPage } from "../../frontend/src/lib/login-page.js";
 
 const pages = path.join(path.dirname(fileURLToPath(import.meta.url)), "pages");
 // Requests per path, for the pages that count them.
@@ -1168,6 +1169,47 @@ const SCENARIOS = [
       await call("click", { sessionId, selector: "#link" });
       await new Promise((r) => setTimeout(r, 2500));
       expect((await hook("take", 0)) === "", "an old copy isn't taken");
+    },
+  },
+  {
+    id: "takeover-focused-field",
+    about: "The takeover page tells which vault kind the page's focused field is, through shadow roots, without changing the page",
+    async run({ call, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: `${SITE}/focus.html` });
+      const field = (id) =>
+        id === "code" ? "document.querySelector('x-code').shadowRoot.getElementById('code')" : `document.getElementById(${JSON.stringify(id)})`;
+      // As the takeover page asks it, after the page (not us) put focus there.
+      const focused = async (id) => {
+        await js(call, sessionId, id ? `(${field(id)}.focus(), 1)` : "(document.activeElement.blur(), 1)");
+        return JSON.parse(await js(call, sessionId, `JSON.stringify((${loginPage})("focused"))`));
+      };
+      const keys = new Set();
+      for (const [id, want] of [
+        ["email", "user"],
+        ["pw", "pass"],
+        ["code", "otp"],
+        ["search", null],
+        ["nick", null],
+        ["locked", null],
+        [null, null],
+      ]) {
+        const got = await focused(id);
+        expect((got?.kind ?? null) === want, `${id ?? "nothing"} focused reads as ${want}: ${JSON.stringify(got)}`);
+        if (got) {
+          keys.add(got.key);
+          expect(got.rect.width > 0 && got.rect.height > 0, `${id} comes with its box: ${JSON.stringify(got.rect)}`);
+        }
+      }
+      expect(keys.size === 3, `each field has its own key: ${[...keys].join(", ")}`);
+      // Asking leaves the page as it was: focus, values, and nothing kept on the window.
+      await focused("pw");
+      const after = await js(
+        call,
+        sessionId,
+        "JSON.stringify([document.activeElement.id, document.getElementById('pw').value, Object.getOwnPropertySymbols(window).length])",
+      );
+      expect(after === JSON.stringify(["pw", "", 0]), `the page is unchanged: ${after}`);
     },
   },
   {
