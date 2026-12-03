@@ -1,4 +1,31 @@
 # Changelog
+## 0.2.2 (2026-12-03)
+
+### Features
+
+#### A 403 bot check gets one reload
+
+- `navigate` loads a page once more when it is a bot check refused with
+  HTTP 403 that didn't clear by itself, as Akamai's first visit is: that
+  visit sets the cookies (`_abck`, `bm_sz`) its next request needs. It
+  pauses briefly first, keeps time back for the reload within `timeout`,
+  never reloads more than once per call, and says in its result that it
+  did, whether the page then passed or is still reported
+  `blocked: "challenge"`. A 429 is not reloaded, as that asks for less
+  traffic.
+
+### Fixes
+
+#### The navigator agent's guide is published for other copies
+
+The agent doc's prose and tool reference now sit between guide markers and are
+published as `plugin/agents/navigator-guide.md`, so a copy of the agent that
+reaches the tools another way (through Executor, say) splices the whole guide
+instead of copying the prose by hand. The guide also gains what that copy had
+learned: opening by name, device presets, act, ask, select_option, the
+takeover's `watching` and `expired` fields, and more. A test fails when the
+guide is stale.
+
 ## 0.2.1 (2026-12-03)
 
 ### Features
