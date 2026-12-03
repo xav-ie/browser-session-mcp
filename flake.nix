@@ -270,7 +270,16 @@
                       "CHROME_BIN=${pkgs.ungoogled-chromium}/bin/chromium "
                       "MCP_BIN=${config.packages.browser-session-mcp-ci}/bin/browser-session "
                       "TAKEOVER_BASE_URL=http://127.0.0.1:1 "
-                      "node ${./tests}/scenarios/run.mjs 2>&1"
+                      "node ${
+                        # run.mjs imports the takeover page's copy hook.
+                        pkgs.lib.fileset.toSource {
+                          root = ./.;
+                          fileset = pkgs.lib.fileset.unions [
+                            ./tests
+                            ./frontend/src/lib/copy-hook.js
+                          ];
+                        }
+                      }/tests/scenarios/run.mjs 2>&1"
                   )
                 '';
               };
