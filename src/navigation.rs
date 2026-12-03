@@ -142,7 +142,11 @@ pub const REPORT_FN: &str = r#"function() {
   var frames = Array.prototype.map.call(document.querySelectorAll('iframe'), function(f) { return f.src || ''; }).join(' ');
   var CAPTCHA = /captcha-delivery\.com|challenges\.cloudflare\.com|hcaptcha\.com\/captcha|arkoselabs|funcaptcha|perimeterx|px-captcha/i;
   var blocked = null;
-  if (WALL.test(title) || (text.length < 2000 && WALL.test(head)) || (CAPTCHA.test(frames) && text.length < 1000)) {
+  // Akamai's first-visit 403 ("Error Page") and Kasada's 429 are near-empty
+  // pages that run a script and then let the browser through, if it passes.
+  var REFUSED = status === 403 || status === 429 || status === 503;
+  var BARE = text.trim().length < 200 || /^(error page|access denied)?$/i.test(title.trim());
+  if (WALL.test(title) || (text.length < 2000 && WALL.test(head)) || (CAPTCHA.test(frames) && text.length < 1000) || (REFUSED && BARE)) {
     blocked = 'challenge';
   } else {
     var pw = Array.prototype.some.call(document.querySelectorAll('input[type="password"]'), function(e) { return e.getClientRects().length > 0; });

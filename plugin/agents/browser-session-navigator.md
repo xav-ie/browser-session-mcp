@@ -57,6 +57,10 @@ parameters, generated from the server's own definitions. What to reach for:
   then read the console errors and failed requests of that visit. For slowness,
   `start_profiling`, reproduce, `stop_profiling`: long tasks split into JS,
   browser-native and GC time, the hottest functions, and a `.cpuprofile`.
+- **Stealth is on by default**: pages never see the CDP tell some bot detection
+  (Kasada) looks for, and `evaluate` still reads page globals. Console messages
+  aren't captured in it; open the session with `stealth: false` when you need
+  `list_console_messages` to debug a page (network logs work either way).
 - **Settings** live in `configure_session` (stealth, humanize, CPU and network
   throttling, init scripts). Input is humanized by default, so a click takes about
   half a second; turn it off only when speed matters and the site has no bot
@@ -158,7 +162,7 @@ Open a new isolated browser session and return its sessionId; call this first, t
 - `device` ("pixel-7" | "galaxy-s23" | "iphone-15" | "iphone-se" | "ipad-air" | "laptop" | "desktop-1080p"): A device preset: its screen size, pixel ratio, User-Agent and, for phones and tablets, a touch screen.
 - `humanize` (boolean): Move, click, type and scroll like a person so bot detection that watches input passes: a curved cursor path with held buttons, a typing rhythm, dropdowns chosen with the keyboard, wheel scrolling.
 - `name` (string): Reuse the open session with this name, or open one with the login saved under it; its login is saved under the name on takeover and close.
-- `stealth` (boolean): Start with stealth on (true) or off (false), as configure_session's `stealth` sets it: on hides the CDP Runtime.enable tell from bot detection, but turns console capture off and runs `evaluate` in an isolated world.
+- `stealth` (boolean): Stealth, on by default: the page never sees the CDP Runtime.enable tell that bot detection (Kasada) looks for.
 - `useMobileUA` (boolean): Emulate a phone: a mobile User-Agent and client hints, mobile device metrics and a touch screen.
 - `userAgent` (string): A User-Agent string to send instead of Chrome's, e.g. a specific phone's; with useMobileUA the session is also a touch phone.
 - `viewport` (object): Window size in CSS pixels, { width, height, deviceScaleFactor? }.
@@ -496,7 +500,7 @@ Read or change a session's settings: stealth, humanized input, CPU and network t
 - `humanize` (boolean): true makes input look human (curved cursor paths, a typing rhythm, wheel scrolling; a click takes about half a second), false makes it instant.
 - `network` (one of several): A preset ("slow3g", "slow4g", "fast4g" as in Chrome DevTools, "offline", or "off" for none) or custom {latencyMs, downloadKbps, uploadKbps}.
 - `removeInitScripts` (string[]): Ids of init scripts to remove, from `initScripts`.
-- `stealth` (boolean): true turns stealth on, false turns it off.
+- `stealth` (boolean): true turns stealth on (the default); false turns console capture on, with the CDP tell some bot detection sees.
 
 ### `request_human_takeover`
 

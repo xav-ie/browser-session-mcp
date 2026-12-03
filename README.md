@@ -34,7 +34,8 @@ credentials.
   disk, grouped by page visit, for the agent to read back while debugging.
 - **Gets past bot checks.** No `Runtime.enable` tell, a consistent User-Agent
   and Client Hints, no injected scripts unless you add one, and real mouse and
-  keyboard input. Stealth can be switched on and off per session.
+  keyboard input. Sessions are in stealth by default; turning it off captures
+  console messages, with the CDP tell.
 - **Test like a slow phone.** Throttle a session's CPU and network, and run
   your own script before the page's to time what happens from the first byte.
 - **Drive someone's own Chrome.** A guest grant lets an agent work in a
@@ -207,7 +208,7 @@ turns passkey prompts down, so sites fall back to a password or a code.
 <summary><b>Every tool with its arguments</b></summary>
 
 **Sessions**
-- `open_browser_session({ device?, viewport?, useMobileUA?, userAgent?, name?, humanize?, stealth? })` → `{ sessionId, pageCount, activeUrl }`: `device` is a preset (`pixel-7`, `galaxy-s23`, `iphone-15`, `iphone-se`, `ipad-air`, `laptop`, `desktop-1080p`) setting the screen, pixel ratio, User-Agent and touch; `useMobileUA` makes it a touch phone (mobile UA, device metrics and a touch screen); `viewport.deviceScaleFactor` sets the pixel ratio and `userAgent` replaces the User-Agent, overriding a preset's; `name` reuses the open session with that name, or opens one with the login saved under it, and saves its login when a takeover finishes and when it closes; `humanize` (default `true`) moves, clicks, types and scrolls like a person so bot detection that watches input passes, and `false` makes input direct and faster (see [Humanized input](docs/how-it-works.md#humanized-input)); `stealth` starts it with stealth on or off, as `configure_session` sets it
+- `open_browser_session({ device?, viewport?, useMobileUA?, userAgent?, name?, humanize?, stealth? })` → `{ sessionId, pageCount, activeUrl }`: `device` is a preset (`pixel-7`, `galaxy-s23`, `iphone-15`, `iphone-se`, `ipad-air`, `laptop`, `desktop-1080p`) setting the screen, pixel ratio, User-Agent and touch; `useMobileUA` makes it a touch phone (mobile UA, device metrics and a touch screen); `viewport.deviceScaleFactor` sets the pixel ratio and `userAgent` replaces the User-Agent, overriding a preset's; `name` reuses the open session with that name, or opens one with the login saved under it, and saves its login when a takeover finishes and when it closes; `humanize` (default `true`) moves, clicks, types and scrolls like a person so bot detection that watches input passes, and `false` makes input direct and faster (see [Humanized input](docs/how-it-works.md#humanized-input)); `stealth` (default `true`) keeps the CDP Runtime tell away from the page; `false` captures console messages, with the tell
 - `close_browser_session({ sessionId })`: safe to call twice; a named session saves its login first
 - `list_browser_sessions()` → `[{ sessionId, pageCount, activeUrl, name?, createdAt?, lastUsedAt? }]`
 
@@ -254,7 +255,7 @@ Find the JavaScript behind a slow or hung page:
 
 **Session settings** (throttling and init scripts are applied by the `listener` role ⚙ to every tab of the session, including ones opened later)
 - `configure_session({ sessionId, stealth?, humanize?, cpuThrottlingRate?, network?, addInitScripts?, removeInitScripts? })` → `{ stealth, humanize, cpuThrottlingRate, network, initScripts, addedInitScripts? }`: with only `sessionId` it reads every setting; otherwise it applies just the fields given and returns the result. A bad field changes nothing and the error names it
-  - `stealth`: `true` drops the CDP Runtime domain to pass bot gates, at the cost of console capture and main-world `evaluate`
+  - `stealth`: on by default, keeping the CDP Runtime domain off so bot detection doesn't see it; `false` captures console messages and uncaught errors, with the tell. `evaluate` runs in the main world either way
   - `cpuThrottlingRate`: CPU slowdown, 1 to 100
   - `network`: a DevTools preset (`slow3g`, `slow4g`, `fast4g`, `offline`, `off`) or `{ latencyMs, downloadKbps, uploadKbps }`; throttling is in place on every open tab when it returns
   - `addInitScripts: [{ source }]`: runs each `source` in the main world at the start of every page load, before the page's own scripts, from each tab's next navigation; their ids come back in `addedInitScripts`
