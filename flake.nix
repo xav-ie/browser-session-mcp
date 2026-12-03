@@ -207,10 +207,12 @@
                   { pkgs, ... }:
                   {
                     imports = [ ./nixos-module.nix ];
-                    # Two Chromes are live during the run (the module's persistent
-                    # one + the self-contained one smoke.sh spins up), so give the
-                    # VM headroom.
-                    virtualisation.memorySize = 4096;
+                    # Three Chromes are live during the run (the module's persistent
+                    # one, and one each that smoke.sh and the scenarios spin up side
+                    # by side), so give the VM headroom: a GitHub runner's 4 cores
+                    # and well under its 16 GiB.
+                    virtualisation.cores = 4;
+                    virtualisation.memorySize = 6144;
 
                     services.browser-session = {
                       enable = true;
@@ -232,6 +234,18 @@
                     # smoke.sh's harness: coproc/bash, JSON extraction, /json probe.
                     environment.systemPackages = [
                       config.packages.browser-session-mcp-ci
+                      # `background NAME COMMAND...` starts COMMAND detached. Its
+                      # output goes live to the journal, which the test log shows
+                      # as "NAME[pid]: line", and whole to /tmp/NAME.log; its exit
+                      # status lands in /tmp/NAME.status once it ends.
+                      (pkgs.writeShellScriptBin "background" ''
+                        name=$1
+                        shift
+                        {
+                          "$@" </dev/null 2>&1 | tee "/tmp/$name.log" | systemd-cat -t "$name"
+                          echo "''${PIPESTATUS[0]}" >"/tmp/$name.status"
+                        } >/dev/null 2>&1 &
+                      '')
                       pkgs.bash
                       # jsonschema: smoke.sh checks every result against its outputSchema.
                       (pkgs.python3.withPackages (ps: [ ps.jsonschema ]))
@@ -241,6 +255,8 @@
                     ];
                   };
                 testScript = ''
+                  from datetime import timedelta
+
                   machine.wait_for_unit("multi-user.target")
 
                   # --- module wiring: the host-side daemons come up ---
@@ -256,17 +272,19 @@
                   machine.succeed("systemctl start browser-session-reaper.service")
                   machine.succeed("systemctl is-active --quiet chrome-headless.service")
 
-                  # --- protocol: the full MCP tool surface end-to-end ---
+                  # --- protocol and scenarios, side by side ---
+                  # smoke.sh drives the full MCP tool surface; the scenarios replay
+                  # real-use problems on local pages. Neither touches the module's
+                  # Chrome, takeover daemon or state: each starts its own Chrome on a
+                  # free port, with its own temporary STATE_DIR and takeover setup,
+                  # so they run at once. Each streams to the log under its name,
+                  # keeps a whole log, and fails the test on its own.
                   machine.succeed(
-                      "env "
+                      "background smoke env "
                       "CHROME_BIN=${pkgs.ungoogled-chromium}/bin/chromium "
                       "MCP_BIN=${config.packages.browser-session-mcp-ci}/bin/browser-session "
-                      "bash ${./scripts/smoke.sh} 2>&1"
-                  )
-
-                  # --- scenarios: real-use problems on local pages ---
-                  machine.succeed(
-                      "env "
+                      "bash ${./scripts/smoke.sh}",
+                      "background scenarios env "
                       "CHROME_BIN=${pkgs.ungoogled-chromium}/bin/chromium "
                       "MCP_BIN=${config.packages.browser-session-mcp-ci}/bin/browser-session "
                       "TAKEOVER_BASE_URL=http://127.0.0.1:1 "
@@ -279,8 +297,21 @@
                             ./frontend/src/lib/copy-hook.js
                           ];
                         }
-                      }/tests/scenarios/run.mjs 2>&1"
+                      }/tests/scenarios/run.mjs",
                   )
+                  machine.wait_until_succeeds(
+                      "test -e /tmp/smoke.status -a -e /tmp/scenarios.status",
+                      timeout=timedelta(minutes=30),
+                  )
+                  failed = [
+                      name
+                      for name in ("smoke", "scenarios")
+                      if machine.succeed(f"cat /tmp/{name}.status").strip() != "0"
+                  ]
+                  for name in failed:
+                      print(f"--- {name} failed; its whole output ---")
+                      print(machine.succeed(f"cat /tmp/{name}.log"))
+                  assert not failed, f"{' and '.join(failed)} failed"
                 '';
               };
             };

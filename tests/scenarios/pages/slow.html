@@ -6,11 +6,17 @@
 <h1>Slow page</h1>
 <p>Content that a late banner pushes down.</p>
 <script>
-  // After the first paint, as a heavy tag or framework hydrating would.
-  setTimeout(() => {
-    const start = performance.now();
-    while (performance.now() - start < 300) {}
-  }, 100);
+  // After the first paint, as a heavy tag or framework hydrating would. Waits
+  // for the paint itself, since a busy machine can paint later than any fixed
+  // delay, and blocking time only counts what comes after it.
+  new PerformanceObserver((list, observer) => {
+    if (!list.getEntriesByName("first-contentful-paint").length) return;
+    observer.disconnect();
+    setTimeout(() => {
+      const start = performance.now();
+      while (performance.now() - start < 300) {}
+    }, 100);
+  }).observe({ type: "paint", buffered: true });
   setTimeout(() => {
     const banner = document.createElement("div");
     banner.style.height = "200px";
