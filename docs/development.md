@@ -32,7 +32,7 @@ Every push and pull request runs these; run them locally before you push:
 | Scenarios, with Jev's recorded answers | `CHROME_BIN=... MCP_BIN=$PWD/target/debug/browser-session node tests/scenarios/run.mjs` (see [Jev's answers in the scenarios](#jevs-answers-in-the-scenarios)) | CI, in the NixOS VM test |
 | Workflows | `actionlint`, `zizmor .github` | Lint |
 | Shell scripts | `shellcheck scripts/*.sh` | Lint |
-| Agent docs' tool reference up to date | `UPDATE_AGENT_DOC=1 cargo test agent_doc` writes `plugin/agents/tool-reference.md` and the agent doc's generated part; `cargo test` fails when they're stale | CI |
+| Agent docs' tool reference and guide up to date | `UPDATE_AGENT_DOC=1 cargo test agent_doc` writes `plugin/agents/tool-reference.md`, the agent doc's generated part, and `plugin/agents/navigator-guide.md` (the doc's prose and reference, which other copies of the agent doc splice); `cargo test` fails when they're stale | CI |
 | Diagrams and logo up to date | `node scripts/diagrams.mjs` and `node scripts/logo.mjs`, then `git status` | Lint |
 | Commit messages | summary up to 72 characters, body up to 6 lines | Lint |
 | CodeQL (Rust, TypeScript, workflows) | | Security |

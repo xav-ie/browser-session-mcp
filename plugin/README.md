@@ -25,6 +25,16 @@ This repo _is_ a Claude Code marketplace. Add it, then install the plugin:
   CSS selector, inspects per-visit console/network logs, and hands logins to a
   human via takeover.
 
+## Your own copy of the agent
+
+If your agent reaches the tools some other way (through a proxy such as
+Executor rather than as native MCP tools), keep your own agent doc with your
+frontmatter and a short note on how a call maps onto your transport, then
+splice in [`agents/navigator-guide.md`](agents/navigator-guide.md): the
+shared guide and the generated tool reference, published from this agent doc.
+Put it between the same `<!-- guide:start ... -->` and `<!-- guide:end -->`
+markers so a later version can replace it whole.
+
 ## Wiring the MCP yourself
 
 The agent is inert without the `browser-session` MCP connected to your client.

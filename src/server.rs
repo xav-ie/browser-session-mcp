@@ -106,7 +106,7 @@ impl ServerHandler for BrowserSessionServer {
                     return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                         "A person has the takeover page open and control of this session, so calls \
                          that act on it are paused until they hand control back. take_screenshot, \
-                         take_snapshot and list_pages still work; close_browser_session waits too. \
+                         take_snapshot and list_pages still work; close_browser_session fails too. \
                          Wait with await_human_takeover(token=\"{token}\")."
                     ))])
                     .into());
@@ -169,7 +169,7 @@ const UNLOCKED_TOOLS: &[&str] = &[
 ];
 
 /// Tools that run on a session while a person has it through a takeover
-/// page: looks that change nothing on the page. Closing waits like any other
+/// page: looks that change nothing on the page. Closing is held like any other
 /// act, so the session is never pulled out from under the person.
 const DURING_TAKEOVER: &[&str] = &["take_screenshot", "take_snapshot", "list_pages"];
 
@@ -7902,7 +7902,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "request_human_takeover",
-            "Get a human takeover link (URL) for the session's active page, so a person can log in themselves (passwords/passkeys the agent must not see).\nUse it only when a login needs a person; for a site you've logged into before, try load_browser_state first. Show the returned url to the user first, and keep the token for await_human_takeover. Does NOT block. The person starts in control: while they have the page open, calls that act on the session (navigate, click, type, evaluate, wait_for and the like) fail until they hand control back, but take_screenshot, take_snapshot, list_pages and the log tools still work; close_browser_session waits too, and once it can run it ends the takeover. Until someone opens the link, and once its page is closed, nothing is held. After they hand back, the link stays open for them to watch you work, and they can take control again, which holds your calls the same way. After showing the URL, run await_human_takeover in a background task (subagent or job), since the human may take many minutes; with no background task, end your turn and call it once the user says they're done. The URL is a bearer credential that gives live control of the tab until `ttlMinutes` passes, so share it only with the intended person. Fails if TAKEOVER_BASE_URL isn't configured on the server.",
+            "Get a human takeover link (URL) for the session's active page, so a person can log in themselves (passwords/passkeys the agent must not see).\nUse it only when a login needs a person; for a site you've logged into before, try load_browser_state first. Show the returned url to the user first, and keep the token for await_human_takeover. Does NOT block. The person starts in control: while they have the page open, calls that act on the session (navigate, click, type, evaluate, wait_for and the like) fail until they hand control back, but take_screenshot, take_snapshot, list_pages and the log tools still work; close_browser_session fails too, and once the page is closed it ends the takeover. Until someone opens the link, and once its page is closed, nothing is held. After they hand back, the link stays open for them to watch you work, and they can take control again, which holds your calls the same way. After showing the URL, run await_human_takeover in a background task (subagent or job), since the human may take many minutes; with no background task, end your turn and call it once the user says they're done. The URL is a bearer credential that gives live control of the tab until `ttlMinutes` passes, so share it only with the intended person. Fails if TAKEOVER_BASE_URL isn't configured on the server.",
             object_schema(
                 &[
                     session_id,
@@ -8138,26 +8138,34 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    /// The agent docs' tool reference is rendered from these definitions;
-    /// `UPDATE_AGENT_DOC=1 cargo test agent_doc` writes it after a change.
+    /// The agent docs' tool reference is rendered from these definitions,
+    /// and their shared guide is published from the plugin's agent doc;
+    /// `UPDATE_AGENT_DOC=1 cargo test agent_doc` writes both after a change.
     #[test]
     fn agent_doc_is_current() {
+        use crate::agent_doc::{END, GUIDE_END, GUIDE_START, START, between, render, splice};
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let reference = crate::agent_doc::render(&tool_defs());
+        let reference = render(&tool_defs());
         let ref_path = root.join("plugin/agents/tool-reference.md");
+        let guide_path = root.join("plugin/agents/navigator-guide.md");
         let doc_path = root.join("plugin/agents/browser-session-navigator.md");
         let doc = std::fs::read_to_string(&doc_path).expect("agent doc");
-        let spliced = crate::agent_doc::splice(&doc, &reference).expect("agent doc markers");
+        let spliced = splice(&doc, START, END, &reference).expect("agent doc tool markers");
+        let guide = between(&spliced, GUIDE_START, GUIDE_END).expect("agent doc guide markers");
+        // Written back as other copies splice it, so they match the doc.
+        let spliced = splice(&spliced, GUIDE_START, GUIDE_END, &guide).expect("guide markers");
         if std::env::var_os("UPDATE_AGENT_DOC").is_some() {
             std::fs::write(&ref_path, &reference).expect("write tool reference");
+            std::fs::write(&guide_path, &guide).expect("write guide");
             std::fs::write(&doc_path, &spliced).expect("write agent doc");
             return;
         }
-        let stale = std::fs::read_to_string(&ref_path).ok().as_deref() != Some(reference.as_str())
-            || doc != spliced;
+        let current = |path: &std::path::Path, want: &str| {
+            std::fs::read_to_string(path).ok().as_deref() == Some(want)
+        };
         assert!(
-            !stale,
-            "the agent docs' tool reference is out of date; run UPDATE_AGENT_DOC=1 cargo test agent_doc"
+            current(&ref_path, &reference) && current(&guide_path, &guide) && doc == spliced,
+            "the agent docs' tool reference or guide is out of date; run UPDATE_AGENT_DOC=1 cargo test agent_doc"
         );
     }
 
