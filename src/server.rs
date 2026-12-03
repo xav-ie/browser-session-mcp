@@ -492,8 +492,13 @@ impl BrowserSessionServer {
         };
         // The session outlives a failed load, and saying so keeps a script
         // that opened it in the same call from losing it.
-        let loaded = match navigation::load(&page, target, event, Duration::from_millis(timeout_ms))
-            .await
+        let mut loaded = match navigation::load(
+            &page,
+            target,
+            event,
+            Duration::from_millis(timeout_ms),
+        )
+        .await
         {
             Ok(l) => l,
             Err(e) => {
@@ -580,10 +585,22 @@ impl BrowserSessionServer {
         let mut report = read_report().await.unwrap_or_default();
         // A bot check (DataDome's interstitial, Cloudflare's "Just a moment")
         // often passes a real browser through by itself a few seconds later:
-        // give it that long before calling the page blocked.
-        if report.blocked.as_deref() == Some("challenge") {
+        // give it that long before calling the page blocked. One refused
+        // with a 403 (Akamai's first visit) may instead have set the cookies
+        // its next request needs, so that one is loaded once more, keeping
+        // time back for it, before it counts as blocked.
+        let mut reloaded = false;
+        while report.blocked.as_deref() == Some("challenge") {
             let left = Duration::from_millis(timeout_ms).saturating_sub(started.elapsed());
-            let wait = left.min(Duration::from_millis(CHALLENGE_WAIT_MS));
+            let retry = !reloaded && !loaded.same_document && report.status == Some(403);
+            let reserve = if retry {
+                Duration::from_millis(CHALLENGE_RELOAD_RESERVE_MS)
+            } else {
+                Duration::ZERO
+            };
+            let wait = left
+                .saturating_sub(reserve)
+                .min(Duration::from_millis(CHALLENGE_WAIT_MS));
             let waited = tokio::time::Instant::now();
             let challenge = (report.url.clone(), report.status);
             let mut cleared = None;
@@ -599,29 +616,62 @@ impl BrowserSessionServer {
                 }
             }
             let secs = waited.elapsed().as_secs_f64();
-            match cleared {
-                Some(mut now) => {
-                    // A check that swaps its content in place leaves the
-                    // document's own status, the challenge's, behind.
-                    if (now.url.clone(), now.status) == challenge
-                        && now.status.is_some_and(|s| s >= 400)
-                    {
-                        now.status = None;
-                    }
-                    note.push_str(&format!(" A bot check cleared itself after {secs:.1}s."));
-                    report = now;
+            if let Some(mut now) = cleared {
+                // A check that swaps its content in place leaves the
+                // document's own status, the challenge's, behind.
+                if (now.url.clone(), now.status) == challenge
+                    && now.status.is_some_and(|s| s >= 400)
+                {
+                    now.status = None;
                 }
-                None => {
-                    note.push_str(&format!(
-                        " It was still a bot check after waiting {secs:.1}s for it to clear."
-                    ));
-                    // Some checks (Kasada) see the CDP Runtime tell a session
-                    // without stealth has.
-                    if !takeover::is_stealth(&session_id).await {
-                        note.push_str(" This session isn't in stealth; one opened with stealth (the default) may pass it.");
-                    }
-                }
+                note.push_str(&format!(" A bot check cleared itself after {secs:.1}s."));
+                report = now;
+                break;
             }
+            let left = Duration::from_millis(timeout_ms).saturating_sub(started.elapsed());
+            if retry && left >= Duration::from_millis(CHALLENGE_RELOAD_MIN_MS) {
+                // A moment, as a person would take, before loading it again.
+                let pause = if crate::humanize::enabled() {
+                    crate::humanize::with_rng(|r| r.uniform(700.0, 1500.0))
+                } else {
+                    500.0
+                };
+                crate::humanize::pause(pause).await;
+                reloaded = true;
+                let left = Duration::from_millis(timeout_ms).saturating_sub(started.elapsed());
+                match navigation::load(&page, navigation::Target::Reload, event, left).await {
+                    Ok(l) => loaded.still_loading = l.still_loading,
+                    Err(e) => {
+                        note.push_str(&format!(
+                            " It was a bot check (HTTP 403), and loading it once more failed: {e:#}."
+                        ));
+                        break;
+                    }
+                }
+                report = read_report().await.unwrap_or_default();
+                note.push_str(if report.blocked.as_deref() == Some("challenge") {
+                    " It was a bot check (HTTP 403), so it was loaded once more; it still was."
+                } else {
+                    " It was a bot check (HTTP 403), so it was loaded once more, and passed."
+                });
+                continue;
+            }
+            note.push_str(&format!(
+                " It was still a bot check after waiting {secs:.1}s for it to clear."
+            ));
+            if retry {
+                note.push_str(
+                    " There was no time left to load it once more, which can pass a check that sets its cookies on the first visit; a longer timeout leaves room for that.",
+                );
+            }
+            // Some checks (Kasada) see the CDP Runtime tell a session
+            // without stealth has.
+            if !takeover::is_stealth(&session_id).await {
+                note.push_str(
+                    " This session isn't in stealth; one opened with stealth (the default) may pass it.",
+                );
+            }
+            break;
         }
         let resolved_url = match report.url.clone() {
             Some(u) => u,
@@ -6861,6 +6911,12 @@ impl Drop for InFlight {
 /// itself before reporting the page blocked.
 const CHALLENGE_WAIT_MS: u64 = 8_000;
 
+/// Time a bot check refused with HTTP 403 keeps back from that wait, within
+/// `navigate`'s timeout, to load the page once more; and the least left
+/// for that reload to be worth starting.
+const CHALLENGE_RELOAD_RESERVE_MS: u64 = 5_000;
+const CHALLENGE_RELOAD_MIN_MS: u64 = 1_500;
+
 /// A request open this long no longer counts against the network going
 /// quiet.
 const LONG_REQUEST_MS: u64 = 5_000;
@@ -7161,7 +7217,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "navigate",
-            "Load a URL in the session's active tab (or, with `reload`, the current page again) and return once the page's load event fires, or with `waitUntil: networkidle` once its requests go quiet, or once `text` shows. Use new_page instead to keep the current page and load the URL in a new tab. If every tab was closed, a new one is opened. `url` must be absolute (https://, http://, data:, about:); the same URL as the current one loads it again, and one that differs only in its #fragment changes the fragment without loading. Returns the final url after any redirects, the page's `title`, the HTTP `status` of its document, `blocked` (\"challenge\" for a bot check or access-denied wall, \"login\" for a sign-in form) so a separate look at the page isn't needed (a bot check that passes the browser on by itself, as DataDome's and Cloudflare's often do, is waited out for up to 8 s first), `downloads` when the URL is a file the site sends as an attachment (it downloads, the tab stays where it was, and the call succeeds) or the page starts one, and `stillLoading` when the page showed but hadn't finished within `timeout` (not an error: its content is there, a slow image or script held the load event). Fails with Chrome's net error (e.g. net::ERR_NAME_NOT_RESOLVED) if the page can't load, or if the site doesn't answer within `timeout`; the session stays open either way. Inside the browser's container, localhost is the container itself.",
+            "Load a URL in the session's active tab (or, with `reload`, the current page again) and return once the page's load event fires, or with `waitUntil: networkidle` once its requests go quiet, or once `text` shows. Use new_page instead to keep the current page and load the URL in a new tab. If every tab was closed, a new one is opened. `url` must be absolute (https://, http://, data:, about:); the same URL as the current one loads it again, and one that differs only in its #fragment changes the fragment without loading. Returns the final url after any redirects, the page's `title`, the HTTP `status` of its document, `blocked` (\"challenge\" for a bot check or access-denied wall, \"login\" for a sign-in form) so a separate look at the page isn't needed (a bot check that passes the browser on by itself, as DataDome's and Cloudflare's often do, is waited out for up to 8 s first, and one refused with HTTP 403, as Akamai's first visit is, is loaded once more, which the result says, since it may have set the cookies that let the next request through; navigating again yourself adds nothing), `downloads` when the URL is a file the site sends as an attachment (it downloads, the tab stays where it was, and the call succeeds) or the page starts one, and `stillLoading` when the page showed but hadn't finished within `timeout` (not an error: its content is there, a slow image or script held the load event). Fails with Chrome's net error (e.g. net::ERR_NAME_NOT_RESOLVED) if the page can't load, or if the site doesn't answer within `timeout`; the session stays open either way. Inside the browser's container, localhost is the container itself.",
             object_schema(
                 &[
                     session_id,

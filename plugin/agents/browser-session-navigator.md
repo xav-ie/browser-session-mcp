@@ -72,7 +72,8 @@ to reach for and when.
 that text to show, for pages that render themselves after loading. Its result
 already says the page's `title`, HTTP `status`, and `blocked` (`"challenge"`
 for a bot check, `"login"` for a sign-in form; a check that clears itself is
-waited out first): hand those to a person with `request_human_takeover`. Don't
+waited out first, and a 403 one is loaded once more, so navigating again won't
+pass it): hand those to a person with `request_human_takeover`. Don't
 `evaluate` the title after it. `reload: true` reloads. A "Leave site?" prompt
 from unsaved changes is accepted for you.
 
