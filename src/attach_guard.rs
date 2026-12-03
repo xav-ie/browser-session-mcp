@@ -335,6 +335,49 @@ pub async fn run(browser_url: &str, desktop: Option<UaOverride>) -> Result<()> {
                 }
             }
         }
+        // A tab's cross-site iframes run as targets of their own, which the
+        // tab's override doesn't reach: there a page's scripts (a bot check
+        // in its own frame) saw empty client hints. Attach to each, paused,
+        // give it the session's UA, and do the same for frames inside it.
+        if info["type"] == "page" || info["type"] == "iframe" {
+            ws.send(
+                cdp.msg(
+                    "Target.setAutoAttach",
+                    json!({
+                        "autoAttach": true,
+                        "waitForDebuggerOnStart": true,
+                        "flatten": true,
+                        "filter": [{ "type": "iframe", "exclude": false }, { "exclude": true }],
+                    }),
+                    Some(session),
+                )
+                .1,
+            )
+            .await?;
+        }
+        if info["type"] == "iframe" {
+            if let Some(ctx) = info["browserContextId"].as_str() {
+                let ua = read_session(&sessions_dir(), ctx)
+                    .await
+                    .as_ref()
+                    .and_then(session_ua)
+                    .or_else(|| desktop.clone());
+                if let Some(ua) = ua {
+                    ws.send(
+                        cdp.msg(
+                            "Emulation.setUserAgentOverride",
+                            json!({
+                                "userAgent": ua.user_agent,
+                                "userAgentMetadata": ua.metadata,
+                            }),
+                            Some(session),
+                        )
+                        .1,
+                    )
+                    .await?;
+                }
+            }
+        }
         // CDP handles a session's messages in order, so the overrides above are
         // in place before the tab runs.
         if p["waitingForDebugger"] == true {

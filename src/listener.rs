@@ -17,7 +17,6 @@ use chromiumoxide::cdp::browser_protocol::{
     network::{
         EnableParams as NetworkEnableParams, EventLoadingFailed, EventLoadingFinished,
         EventRequestWillBeSent, EventResponseReceived, ResourceType, SetBlockedUrLsParams,
-        SetUserAgentOverrideParams,
     },
     page::{EnableParams as PageEnableParams, EventFrameNavigated, NavigationType},
     target::{GetTargetsParams, TargetId},
@@ -317,12 +316,7 @@ async fn target_loop(
             .and_then(|r| r.into_value::<bool>().ok())
             .unwrap_or(true);
         if leaks {
-            if let Ok(p) = serde_json::from_value::<SetUserAgentOverrideParams>(json!({
-                "userAgent": ua.user_agent,
-                "userAgentMetadata": ua.metadata,
-            })) {
-                let _ = page.execute(p).await;
-            }
+            let _ = page.execute(user_agent::RawUaOverride::from(ua)).await;
         }
     }
     // Network is enabled above, so setBlockedURLs takes effect on this target.
