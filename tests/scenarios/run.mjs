@@ -13,7 +13,8 @@
 // With CHROME_BIN instead of BROWSER_URL it starts its own headless Chrome.
 // Scenarios that need takeover are skipped without it. Jev scenarios replay
 // recorded answers without a key (see jev-answers.mjs), ask Jev with one, and
-// record with JEV_RECORD=1 too. MCP_BIN and STATE_DIR: see tests/mcp.mjs.
+// record with JEV_RECORD=1 too; a question with no recorded answer fails the
+// run with how to record again. MCP_BIN and STATE_DIR: see tests/mcp.mjs.
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1303,6 +1304,7 @@ for (const s of SCENARIOS.filter((s) => !only || only.includes(s.id))) {
   const t0 = Date.now();
   let mark = "✓";
   let note = s.about;
+  if (jev) jev.scenario = s.id;
   try {
     if (s.needs && !process.env[s.needs]) throw new Skipped(`needs ${s.needs}`);
     // A hung call (a page dialog nobody answers) fails the scenario, not the run.
@@ -1311,6 +1313,9 @@ for (const s of SCENARIOS.filter((s) => !only || only.includes(s.id))) {
       s.run({ call, raw, tools, session, opened }),
       new Promise((_, reject) => (timer = setTimeout(() => reject(new Failed("hung for 60s")), 60_000))),
     ]).finally(() => clearTimeout(timer));
+    // A question with no recorded answer fails the scenario even when it
+    // carried on without the answer.
+    if (jev?.missed(s.id)) throw new Failed(`${jev.missed(s.id)} Jev question(s) with no recorded answer`);
   } catch (e) {
     if (e instanceof Skipped) [mark, note] = ["-", `skipped: ${e.message}`];
     else {
@@ -1328,6 +1333,8 @@ for (const s of SCENARIOS.filter((s) => !only || only.includes(s.id))) {
   console.log(`${mark} ${s.id.padEnd(22)} ${((Date.now() - t0) / 1000).toFixed(1)}s  ${note}`);
 }
 close();
+const missing = jev?.report();
+if (missing) console.log(`\n${missing}`);
 if (recording) {
   if (failed) console.log("Jev answers not saved: a scenario failed.");
   else console.log(`Saved ${jev.save(!!only)} Jev answers to tests/scenarios/jev-answers.json.`);

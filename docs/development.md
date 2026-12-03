@@ -29,6 +29,7 @@ Every push and pull request runs these; run them locally before you push:
 | Build, clippy, formatting, NixOS VM test | `nix flake check` (formatting: `nix fmt`) | CI |
 | Takeover UI types, lint, formatting | `pnpm check:astro`, `pnpm check:lint`, `pnpm check:format` in `frontend/` | CI |
 | Guest extension policy | `node --test 'tests/extension/*.test.mjs'` | CI |
+| Scenarios, with Jev's recorded answers | `CHROME_BIN=... MCP_BIN=$PWD/target/debug/browser-session node tests/scenarios/run.mjs` (see [Jev's answers in the scenarios](#jevs-answers-in-the-scenarios)) | CI, in the NixOS VM test |
 | Workflows | `actionlint`, `zizmor .github` | Lint |
 | Shell scripts | `shellcheck scripts/*.sh` | Lint |
 | Agent docs' tool reference up to date | `UPDATE_AGENT_DOC=1 cargo test agent_doc` writes `plugin/agents/tool-reference.md` and the agent doc's generated part; `cargo test` fails when they're stale | CI |
@@ -45,6 +46,24 @@ also blocks force pushes and deleting main. Repository admins can bypass it,
 which pushing straight to main and merging the release PR both need: the
 release PR is opened with the workflow's own token, and GitHub doesn't run
 workflows for pull requests opened that way.
+
+### Jev's answers in the scenarios
+
+The scenarios in [`tests/scenarios/run.mjs`](../tests/scenarios/run.mjs) that
+use Jev replay answers recorded in `tests/scenarios/jev-answers.json`, so they
+run without a TypeSafe key. Each answer is saved under a hash of the request
+Jev was sent, so editing a page, a scenario or `src/jev.rs` needs nothing more
+unless it changes what Jev is asked. When it does, the run fails, names each
+scenario whose question has no recorded answer and prints the question. Record
+the answers again with a key and commit the file:
+
+```sh
+TYPESAFE_API_KEY=... JEV_RECORD=1 CHROME_BIN=... MCP_BIN=$PWD/target/debug/browser-session \
+  node tests/scenarios/run.mjs
+```
+
+A full recording keeps only the answers the run used, pruning those for
+questions no longer asked; with `--only id,id` it adds to the rest.
 
 ## Diagrams, logo and screenshots
 
