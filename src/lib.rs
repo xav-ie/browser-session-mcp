@@ -53,6 +53,7 @@ macro_rules! icon_hint_js {
     };
 }
 
+pub mod agent_doc;
 pub mod attach_guard;
 pub mod child_capture;
 pub mod chrome;

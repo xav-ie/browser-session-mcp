@@ -8091,6 +8091,29 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
+    /// The agent docs' tool reference is rendered from these definitions;
+    /// `UPDATE_AGENT_DOC=1 cargo test agent_doc` writes it after a change.
+    #[test]
+    fn agent_doc_is_current() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let reference = crate::agent_doc::render(&tool_defs());
+        let ref_path = root.join("plugin/agents/tool-reference.md");
+        let doc_path = root.join("plugin/agents/browser-session-navigator.md");
+        let doc = std::fs::read_to_string(&doc_path).expect("agent doc");
+        let spliced = crate::agent_doc::splice(&doc, &reference).expect("agent doc markers");
+        if std::env::var_os("UPDATE_AGENT_DOC").is_some() {
+            std::fs::write(&ref_path, &reference).expect("write tool reference");
+            std::fs::write(&doc_path, &spliced).expect("write agent doc");
+            return;
+        }
+        let stale = std::fs::read_to_string(&ref_path).ok().as_deref() != Some(reference.as_str())
+            || doc != spliced;
+        assert!(
+            !stale,
+            "the agent docs' tool reference is out of date; run UPDATE_AGENT_DOC=1 cargo test agent_doc"
+        );
+    }
+
     #[test]
     fn upload_file_names_the_shared_folder() {
         let upload = |dir: Option<&std::path::Path>| {
