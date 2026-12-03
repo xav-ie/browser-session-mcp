@@ -1,4 +1,25 @@
 # Changelog
+## 0.2.3 (2026-12-03)
+
+### Features
+
+#### The takeover page has a light theme
+
+The takeover page now follows the reader's system color scheme: in light mode it
+uses the light palette of the docs' diagrams, with the same layout and text that
+meets WCAG AA contrast. Dark mode looks as before. The README's logo and
+takeover screenshot also come in light and dark.
+
+#### A focused login field opens the takeover vault
+
+When the takeover page connects, when the person takes control again, or
+after the tab loads a page, a focused username, email, password or
+one-time code field opens the vault at that kind's box, ready for a
+password manager. It only looks at the page: nothing is typed and no
+`Runtime.enable`. Nothing focused leaves it closed, and once the person
+closes it, the same field doesn't open it again. If the vault would cover
+the field, it moves to the other end of the screen.
+
 ## 0.2.2 (2026-12-03)
 
 ### Features
