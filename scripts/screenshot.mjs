@@ -69,6 +69,8 @@ const url = process.argv[2] ?? "http://example.com/login";
 try {
   const session = await chrome("session", [
     "--disable-blink-features=AutomationControlled",
+    // The sign-in page in dark, to sit under the takeover page's dark bar.
+    "--force-dark-mode",
     `--host-resolver-rules=MAP example.com 127.0.0.1:${site.address().port}`,
   ]);
   const person = await chrome("person", ["--hide-scrollbars"]);
