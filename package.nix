@@ -178,12 +178,20 @@ craneLib.buildPackage (
     # pnpmDeps alone to read the new hash.
     passthru.frontend = frontend;
 
-    # `cargo test` over the same artifacts; the flake's `checks.test`.
+    # `cargo test` over the same artifacts; the flake's `checks.test`. Its
+    # source adds the agent docs, which a test checks against the tools.
     passthru.test = craneLib.cargoTest (
       commonArgs
       // {
         inherit cargoArtifacts;
         doCheck = true;
+        src = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [
+            (lib.fileset.fromSource src)
+            ./plugin/agents
+          ];
+        };
       }
     );
 
