@@ -1,4 +1,7 @@
 /* Palette from xav-ie.github.io: deep purple-black bg, warm-yellow fg, green accent.
+   The light theme follows the reader's OS setting and takes its colors from the
+   diagrams' light palette (docs/diagrams/palette.json), with green and red darkened
+   for contrast on white.
    All rules are global (not scoped): the tab buttons are created at runtime by
    takeover.ts, so Astro's scoped styling wouldn't reach them. */
 :root {
@@ -10,9 +13,41 @@
   --fg: #e7dcc0;
   --muted: #9d8fb5;
   --accent: #fff17b;
+  --accent-tint: rgba(255, 241, 123, 0.1);
   --green: #51d136;
+  --on-green: #0b1206; /* text on green, and on the accent */
+  --green-tint: rgba(81, 209, 54, 0.14);
   --red: #ff6b8a;
+  --disabled: #4d4360;
+  --control-off-bg: #2a2336;
+  --control-off-fg: #6f6685;
+  --shadow: rgba(0, 0, 0, 0.5);
+  --screen: #000;
+  --scrim: rgba(8, 4, 16, 0.85);
   --bar-h: 44px;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #f7f3fb;
+    --bar: #ffffff;
+    --panel: #f7f3fb;
+    --border: #d9cde8;
+    --fg: #1f1430;
+    --muted: #5f5375;
+    --accent: #7c4dbb;
+    --accent-tint: rgba(124, 77, 187, 0.1);
+    --green: #2e7d1e;
+    --on-green: #ffffff;
+    --green-tint: rgba(46, 125, 30, 0.1);
+    --red: #c42b4f;
+    --disabled: #b3a8c4;
+    --control-off-bg: #ece6f4;
+    --control-off-fg: #8f84a3;
+    --shadow: rgba(31, 20, 48, 0.18);
+    --screen: #fff;
+    --scrim: rgba(247, 243, 251, 0.85);
+  }
 }
 
 /* The page is exactly one screen tall: the bar takes what it needs and the
@@ -64,12 +99,12 @@ button svg {
 }
 #bar > button:hover:not(:disabled),
 #actions > button:hover:not(:disabled) {
-  background: rgba(255, 241, 123, 0.1);
+  background: var(--accent-tint);
   color: var(--accent);
 }
 #bar > button:disabled,
 #actions > button:disabled {
-  color: #4d4360;
+  color: var(--disabled);
   cursor: default;
 }
 #url {
@@ -100,7 +135,7 @@ button svg {
   padding: 0 14px;
   border: 0;
   background: var(--green);
-  color: #0b1206;
+  color: var(--on-green);
   font-weight: 700;
 }
 body.watching #actions > #control {
@@ -108,15 +143,15 @@ body.watching #actions > #control {
 }
 #actions > #control:hover:not(:disabled) {
   background: var(--green);
-  color: #0b1206;
+  color: var(--on-green);
   filter: brightness(1.08);
 }
 body.watching #actions > #control:hover:not(:disabled) {
   background: var(--accent);
 }
 #actions > #control:disabled {
-  background: #2a2336;
-  color: #6f6685;
+  background: var(--control-off-bg);
+  color: var(--control-off-fg);
 }
 
 /* Watching: the agent drives, so the page's own controls step aside. */
@@ -141,7 +176,7 @@ body.watching #screen {
   color: var(--fg);
   border: 1px solid var(--border);
   border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 8px 24px var(--shadow);
 }
 
 #vault {
@@ -181,7 +216,7 @@ body.watching #screen {
   cursor: pointer;
 }
 #vault button:hover {
-  background: rgba(81, 209, 54, 0.14);
+  background: var(--green-tint);
 }
 #vault .head {
   display: flex;
@@ -276,7 +311,7 @@ body.watching #screen {
    letting the browser pinch-zoom or scroll the takeover page itself. */
 canvas {
   flex: 0 0 auto;
-  background: #000;
+  background: var(--screen);
   outline: 2px solid var(--green);
   cursor: default;
   touch-action: none;
@@ -293,7 +328,7 @@ canvas {
   border-radius: 8px;
   background: var(--bar);
   border: 1px solid var(--border);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 8px 24px var(--shadow);
   z-index: 900;
 }
 #toast[data-kind="err"] {
@@ -308,7 +343,7 @@ canvas {
   display: none;
   position: fixed;
   inset: 0;
-  background: rgba(8, 4, 16, 0.85);
+  background: var(--scrim);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   color: var(--accent);
