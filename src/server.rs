@@ -476,17 +476,45 @@ impl BrowserSessionServer {
         };
         // The session outlives a failed load, and saying so keeps a script
         // that opened it in the same call from losing it.
-        let loaded =
-            match navigation::load(&page, target, event, Duration::from_millis(timeout_ms)).await {
-                Ok(l) => l,
-                Err(e) => {
-                    let now = page.url().await.ok().flatten();
-                    bail!(
-                        "{e:#} (session {session_id} is still open, on {})",
-                        now.as_deref().unwrap_or("about:blank")
-                    );
+        let loaded = match navigation::load(&page, target, event, Duration::from_millis(timeout_ms))
+            .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                let now = page.url().await.ok().flatten();
+                // A file the site sends as an attachment downloads
+                // instead of loading, and Chrome calls that aborted.
+                if format!("{e:#}").contains("ERR_ABORTED") {
+                    let tabs = sessions.tab_ids(&session_id).await;
+                    let dl = sessions.downloads();
+                    let begun = dl.begun(&session_id, &tabs, DOWNLOAD_BEGIN_WAIT).await;
+                    if begun {
+                        dl.wait(&session_id, &tabs, false, DOWNLOAD_FINISH_WAIT)
+                            .await;
+                        let downloads = dl.take(&session_id, &tabs);
+                        let now = now.unwrap_or_else(|| "about:blank".to_string());
+                        return Ok(ok_text_struct(
+                            format!(
+                                "{url} is a file, so it downloaded instead of loading; the tab stays on {now}.{}",
+                                crate::downloads::describe(&downloads)
+                            ),
+                            NavigateOut {
+                                url: now,
+                                title: String::new(),
+                                status: None,
+                                blocked: None,
+                                still_loading: false,
+                                downloads,
+                            },
+                        ));
+                    }
                 }
-            };
+                bail!(
+                    "{e:#} (session {session_id} is still open, on {})",
+                    now.as_deref().unwrap_or("about:blank")
+                );
+            }
+        };
         let mut note = String::new();
         if loaded.same_document {
             note.push_str(
@@ -579,6 +607,9 @@ impl BrowserSessionServer {
         for d in sessions.take_dialogs(&session_id) {
             note.push_str(&format!(" The page asked ({d}) and it was accepted."));
         }
+        // A page that starts a download as it loads.
+        let downloads = session_downloads(&sessions, &session_id).await;
+        note.push_str(&crate::downloads::describe(&downloads));
         Ok(ok_text_struct(
             format!("Navigated to {resolved_url}{}{note}", report.describe()),
             NavigateOut {
@@ -587,6 +618,7 @@ impl BrowserSessionServer {
                 status: report.status,
                 blocked: report.blocked,
                 still_loading: loaded.still_loading,
+                downloads,
             },
         ))
     }
@@ -603,6 +635,37 @@ impl BrowserSessionServer {
             bail!("`scale` must be between 0.05 and 4");
         }
         let page = sessions.active_page(&session_id).await?;
+        match optional_str(&args, "format").unwrap_or("png") {
+            "png" => {}
+            "pdf" => {
+                for key in ["fullPage", "selector", "scale"] {
+                    if args.contains_key(key) {
+                        bail!(
+                            "`{key}` is for PNG screenshots; a PDF is always the whole page, laid out for print"
+                        );
+                    }
+                }
+                let bytes = page
+                    .pdf(
+                        chromiumoxide::cdp::browser_protocol::page::PrintToPdfParams::builder()
+                            .print_background(true)
+                            .build(),
+                    )
+                    .await
+                    .context("Page.printToPDF")?;
+                let path = capture_path(&session_id, "pdf").await?;
+                tokio::fs::write(&path, &bytes)
+                    .await
+                    .context("saving the PDF")?;
+                let len = bytes.len();
+                return Ok(Screenshot {
+                    text: format!("Saved {len} bytes PDF to {}", path.display()),
+                    png_base64: None,
+                    saved: Some((path, len)),
+                });
+            }
+            other => bail!("unknown format `{other}` (use png or pdf)"),
+        }
         // One element (scrolled into view), or the screen; `scale` resizes
         // either. Clip coordinates are the document's, not the screen's.
         let clip = if let Some(sel) = optional_str(&args, "selector") {
@@ -638,17 +701,7 @@ impl BrowserSessionServer {
             .context("Page.captureScreenshot")?;
         let len = bytes.len();
         if save {
-            // Saved under the state folder, which the host shares, so a
-            // caller that can't take an image (a sandbox) gets a path; not
-            // with the session's logs, which closing it deletes.
-            let dir = logs::session_dir(&crate::state_dir().join("screenshots"), &session_id)?;
-            tokio::fs::create_dir_all(&dir)
-                .await
-                .context("creating the screenshots folder")?;
-            let ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis());
-            let path = dir.join(format!("{ms}.png"));
+            let path = capture_path(&session_id, "png").await?;
             tokio::fs::write(&path, &bytes)
                 .await
                 .context("saving the screenshot")?;
@@ -716,7 +769,7 @@ impl BrowserSessionServer {
             .await
             .with_context(|| format!("clicking {label}"))?;
         let settled = match settle {
-            Some(s) => Some(s.finish(&page).await),
+            Some(s) => Some(s.finish(&page, (&sessions, &session_id)).await),
             None => None,
         };
         let mut after = after_action(&page, before, Some(hit), (&sessions, &session_id)).await;
@@ -767,7 +820,7 @@ impl BrowserSessionServer {
         }
         let on = note.map(|n| format!(" on {n}")).unwrap_or_default();
         let settled = match settle {
-            Some(s) => Some(s.finish(&page).await),
+            Some(s) => Some(s.finish(&page, (&sessions, &session_id)).await),
             None => None,
         };
         let mut after = after_action(&page, before, None, (&sessions, &session_id)).await;
@@ -825,7 +878,7 @@ impl BrowserSessionServer {
             .await
             .with_context(|| format!("tapping {label}"))?;
         let settled = match settle {
-            Some(s) => Some(s.finish(&page).await),
+            Some(s) => Some(s.finish(&page, (&sessions, &session_id)).await),
             None => None,
         };
         let mut after = after_action(&page, before, Some(hit), (&sessions, &session_id)).await;
@@ -2735,6 +2788,11 @@ struct NavigateOut {
     /// The page showed but hadn't finished loading within `timeout`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     still_loading: bool,
+    /// Files downloaded: the URL itself when it's a file the site sends as
+    /// an attachment (the tab then stays where it was), or ones the page
+    /// started.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    downloads: Vec<crate::downloads::DownloadOut>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -5735,6 +5793,10 @@ struct AfterAction {
     /// With `waitFor`: how the wait after the action went.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settled: Option<String>,
+    /// Files the session's pages downloaded since its last report: this
+    /// action's, or ones still running at the last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    downloads: Vec<crate::downloads::DownloadOut>,
 }
 
 const AFTER_ACTION_SETTLE_MS: u64 = 250;
@@ -5899,6 +5961,7 @@ async fn after_action(
     tokio::time::sleep(Duration::from_millis(AFTER_ACTION_SETTLE_MS)).await;
     follow_focus(page).await;
     let answered = sessions.take_dialogs(session_id);
+    let downloads = session_downloads(sessions, session_id).await;
     let rejected = rejected_fields(page).await;
     let changed = typed_changed(page).await;
     let decl = format!(
@@ -5975,7 +6038,23 @@ async fn after_action(
         rejected,
         changed,
         settled: None,
+        downloads,
     }
+}
+
+/// The session's downloads not reported yet, after waiting a moment
+/// ([`crate::downloads::FINISH_WAIT`]) for ones under way to finish.
+async fn session_downloads(
+    sessions: &crate::sessions::SessionManager,
+    session_id: &str,
+) -> Vec<crate::downloads::DownloadOut> {
+    let tabs = sessions.tab_ids(session_id).await;
+    let dl = sessions.downloads();
+    if dl.any_new(session_id, &tabs) {
+        dl.wait(session_id, &tabs, false, crate::downloads::FINISH_WAIT)
+            .await;
+    }
+    dl.take(session_id, &tabs)
 }
 
 impl AfterAction {
@@ -6026,6 +6105,7 @@ impl AfterAction {
             s.push(' ');
             s.push_str(w);
         }
+        s.push_str(&crate::downloads::describe(&self.downloads));
         s
     }
 }
@@ -6528,6 +6608,8 @@ struct Settle {
     selector: Option<(String, SelectorState)>,
     text: Option<String>,
     network: Option<InFlight>,
+    /// Wait for a download to begin and finish.
+    download: bool,
     timeout_ms: u64,
 }
 
@@ -6542,10 +6624,10 @@ impl Settle {
         for key in spec.keys() {
             if !matches!(
                 key.as_str(),
-                "selector" | "state" | "text" | "networkIdle" | "timeout"
+                "selector" | "state" | "text" | "networkIdle" | "download" | "timeout"
             ) {
                 bail!(
-                    "unknown waitFor field {key:?}; it takes selector, state, text, networkIdle and timeout"
+                    "unknown waitFor field {key:?}; it takes selector, state, text, networkIdle, download and timeout"
                 );
             }
         }
@@ -6562,8 +6644,9 @@ impl Settle {
         } else {
             None
         };
-        if selector.is_none() && text.is_none() && network.is_none() {
-            bail!("`waitFor` needs selector, text or networkIdle: true");
+        let download = optional_bool(spec, "download").unwrap_or(false);
+        if selector.is_none() && text.is_none() && network.is_none() && !download {
+            bail!("`waitFor` needs selector, text, networkIdle: true or download: true");
         }
         let timeout_ms = optional_u64(spec, "timeout")
             .unwrap_or(10_000)
@@ -6572,6 +6655,7 @@ impl Settle {
             selector,
             text,
             network,
+            download,
             timeout_ms,
         }))
     }
@@ -6579,7 +6663,11 @@ impl Settle {
     /// Wait for everything asked, within one timeout, and say how it went.
     /// The action is done either way, so a wait that runs out is reported,
     /// not an error: failing would invite doing the action again.
-    async fn finish(self, page: &Page) -> String {
+    async fn finish(
+        self,
+        page: &Page,
+        (sessions, session_id): (&crate::sessions::SessionManager, &str),
+    ) -> String {
         let started = tokio::time::Instant::now();
         let left = |started: tokio::time::Instant| {
             self.timeout_ms
@@ -6606,6 +6694,17 @@ impl Settle {
         if let Some(text) = &self.text {
             if wait_for_text(page, text, left(started)).await.is_err() {
                 missed.push(format!("\"{text}\" to show"));
+            }
+        }
+        if self.download {
+            let tabs = sessions.tab_ids(session_id).await;
+            let wait = Duration::from_millis(left(started));
+            if !sessions
+                .downloads()
+                .wait(session_id, &tabs, true, wait)
+                .await
+            {
+                missed.push("a download to finish".to_string());
             }
         }
         let secs = started.elapsed().as_secs_f64();
@@ -6719,6 +6818,26 @@ const CHALLENGE_WAIT_MS: u64 = 8_000;
 /// quiet.
 const LONG_REQUEST_MS: u64 = 5_000;
 
+/// A new file for a saved screenshot or PDF of the session's page: under the
+/// state folder, which the host shares, so a caller that can't take an image
+/// (a sandbox) gets a path; not with the session's logs, which closing it
+/// deletes.
+async fn capture_path(session_id: &str, ext: &str) -> Result<std::path::PathBuf> {
+    let dir = logs::session_dir(&crate::state_dir().join("screenshots"), session_id)?;
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .context("creating the screenshots folder")?;
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    Ok(dir.join(format!("{ms}.{ext}")))
+}
+
+/// How long a navigate that Chrome aborted waits for the download that
+/// usually explains it to begin, and then to finish.
+const DOWNLOAD_BEGIN_WAIT: Duration = Duration::from_secs(2);
+const DOWNLOAD_FINISH_WAIT: Duration = Duration::from_secs(10);
+
 /// `navigate`'s default limit on loading a page, leaving a host's per-call
 /// limit (60 s on Executor) room for several navigations and their waits.
 const NAVIGATE_TIMEOUT_MS: u64 = 15_000;
@@ -6790,6 +6909,7 @@ fn tool_defs() -> Vec<Tool> {
                 "state": { "type": "string", "enum": ["attached", "visible", "hidden"], "description": "With selector: attached (default) waits for a match, visible for one that shows, hidden for none showing (a spinner gone)." },
                 "text": { "type": "string", "description": "Text to wait for in the page (case-sensitive)." },
                 "networkIdle": { "type": "boolean", "description": "Wait until the requests the action started go quiet." },
+                "download": { "type": "boolean", "description": "Wait for a download the action starts to begin and finish; the result's `downloads` has the file." },
                 "timeout": { "type": "integer", "minimum": 1, "description": "Milliseconds for all of it, at most 25000. Default 10000." }
             }),
         ),
@@ -6994,7 +7114,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "navigate",
-            "Load a URL in the session's active tab (or, with `reload`, the current page again) and return once the page's load event fires, or with `waitUntil: networkidle` once its requests go quiet, or once `text` shows. Use new_page instead to keep the current page and load the URL in a new tab. If every tab was closed, a new one is opened. `url` must be absolute (https://, http://, data:, about:); the same URL as the current one loads it again, and one that differs only in its #fragment changes the fragment without loading. Returns the final url after any redirects, the page's `title`, the HTTP `status` of its document, `blocked` (\"challenge\" for a bot check or access-denied wall, \"login\" for a sign-in form) so a separate look at the page isn't needed (a bot check that passes the browser on by itself, as DataDome's and Cloudflare's often do, is waited out for up to 8 s first), and `stillLoading` when the page showed but hadn't finished within `timeout` (not an error: its content is there, a slow image or script held the load event). Fails with Chrome's net error (e.g. net::ERR_NAME_NOT_RESOLVED) if the page can't load, or if the site doesn't answer within `timeout`; the session stays open either way. Inside the browser's container, localhost is the container itself.",
+            "Load a URL in the session's active tab (or, with `reload`, the current page again) and return once the page's load event fires, or with `waitUntil: networkidle` once its requests go quiet, or once `text` shows. Use new_page instead to keep the current page and load the URL in a new tab. If every tab was closed, a new one is opened. `url` must be absolute (https://, http://, data:, about:); the same URL as the current one loads it again, and one that differs only in its #fragment changes the fragment without loading. Returns the final url after any redirects, the page's `title`, the HTTP `status` of its document, `blocked` (\"challenge\" for a bot check or access-denied wall, \"login\" for a sign-in form) so a separate look at the page isn't needed (a bot check that passes the browser on by itself, as DataDome's and Cloudflare's often do, is waited out for up to 8 s first), `downloads` when the URL is a file the site sends as an attachment (it downloads, the tab stays where it was, and the call succeeds) or the page starts one, and `stillLoading` when the page showed but hadn't finished within `timeout` (not an error: its content is there, a slow image or script held the load event). Fails with Chrome's net error (e.g. net::ERR_NAME_NOT_RESOLVED) if the page can't load, or if the site doesn't answer within `timeout`; the session stays open either way. Inside the browser's container, localhost is the container itself.",
             object_schema(
                 &[
                     session_id,
@@ -7038,10 +7158,18 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "take_screenshot",
-            "Capture a PNG of the session's active tab, or one element of it, and return it as an image or, with `save`, as a file path. Use it when visual layout, styling or images matter; use take_snapshot for a cheaper text view of the page's structure, and evaluate to read specific values. `fullPage` captures the whole scrollable page instead of the visible viewport, which can make a very large image on long pages. It reads the page without changing it. Returns the image plus a caption with its size in bytes.",
+            "Capture a PNG of the session's active tab, or one element of it, and return it as an image or, with `save`, as a file path. Use it when visual layout, styling or images matter; use take_snapshot for a cheaper text view of the page's structure, and evaluate to read specific values. `fullPage` captures the whole scrollable page instead of the visible viewport, which can make a very large image on long pages. It reads the page without changing it. Returns the image plus a caption with its size in bytes. With `format: \"pdf\"` it prints the page to a PDF file instead (Page.printToPDF, backgrounds included) and returns { path, bytes }, for receipts, invoices and articles to keep.",
             object_schema(
                 &[
                     session_id,
+                    (
+                        "format",
+                        &obj(&[
+                            ("type", Value::String("string".into())),
+                            ("enum", json!(["png", "pdf"])),
+                        ]),
+                        "`png` (default) for a screenshot; `pdf` to print the whole page to a PDF file under $STATE_DIR/screenshots/ (no fullPage, selector or scale).",
+                    ),
                     (
                         "fullPage",
                         &bool_t,
@@ -7179,14 +7307,14 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "click",
-            "Click in the session's active tab with real CDP mouse input (trusted events — fires handlers reliably and grants user activation, so it can open popups/new tabs that a JS click can't). Pass a CSS `selector` to click the first match's center, after waiting up to `timeout` for it and scrolling it into view. Plain language works too: a `jev:` prefix (e.g. `jev: the login button`) goes straight to the Jev decision model, and with TYPESAFE_API_KEY configured on the server any selector that matches nothing as CSS is retried as a plain-language goal the same way — the server sends the page's interactive elements to Jev, which picks one (on low confidence or any Jev problem it errors instead of guessing, so nothing is clicked blindly; elements are picked from the page as it is at call time, so wait_for content first if the page is still loading). Or pass both `x` and `y` to click viewport coordinates, which are used only when there is no selector. Don't use evaluate to click: synthetic JS clicks can be ignored by pages. Coordinates outside the viewport are not rejected; the click lands on nothing. A click can submit forms or trigger purchases, like a real user's. Returns a confirmation naming what was clicked, and `rejected`: fields the page refused during the click with their messages (a required field left empty, or the page's own error text), when a form wasn't sent. Fails if the selector matches nothing within `timeout` and Jev can't (or isn't configured to) resolve it, or if neither a selector nor both coordinates are given.",
+            "Click in the session's active tab with real CDP mouse input (trusted events — fires handlers reliably and grants user activation, so it can open popups/new tabs that a JS click can't). Pass a CSS `selector` to click the first match's center, after waiting up to `timeout` for it and scrolling it into view. Plain language works too: a `jev:` prefix (e.g. `jev: the login button`) goes straight to the Jev decision model, and with TYPESAFE_API_KEY configured on the server any selector that matches nothing as CSS is retried as a plain-language goal the same way — the server sends the page's interactive elements to Jev, which picks one (on low confidence or any Jev problem it errors instead of guessing, so nothing is clicked blindly; elements are picked from the page as it is at call time, so wait_for content first if the page is still loading). Or pass both `x` and `y` to click viewport coordinates, which are used only when there is no selector. Don't use evaluate to click: synthetic JS clicks can be ignored by pages. Coordinates outside the viewport are not rejected; the click lands on nothing. A click can submit forms or trigger purchases, like a real user's. Returns a confirmation naming what was clicked, and `rejected`: fields the page refused during the click with their messages (a required field left empty, or the page's own error text), when a form wasn't sent; and `downloads`: files the session's pages downloaded since its last report (a link to a receipt or export), each with the `path` it was saved to, its `name`, `bytes` and `state`. Fails if the selector matches nothing within `timeout` and Jev can't (or isn't configured to) resolve it, or if neither a selector nor both coordinates are given.",
             object_schema(
                 &[
                     session_id,
                     (
                         "waitFor",
                         &wait_after_t,
-                        "What to wait for once the action is done, instead of a fixed pause: { text }, { selector, state }, { networkIdle: true }, or several, e.g. { text: \"Added to cart\" } or { selector: \".spinner\", state: \"hidden\" }. A wait that runs out is reported in the result, not an error, since the action already happened.",
+                        "What to wait for once the action is done, instead of a fixed pause: { text }, { selector, state }, { networkIdle: true }, { download: true }, or several, e.g. { text: \"Added to cart\" } or { selector: \".spinner\", state: \"hidden\" }. A wait that runs out is reported in the result, not an error, since the action already happened.",
                     ),
                     (
                         "selector",
@@ -7222,7 +7350,7 @@ fn tool_defs() -> Vec<Tool> {
                     (
                         "waitFor",
                         &wait_after_t,
-                        "What to wait for once the action is done, instead of a fixed pause: { text }, { selector, state }, { networkIdle: true }, or several, e.g. { text: \"Added to cart\" } or { selector: \".spinner\", state: \"hidden\" }. A wait that runs out is reported in the result, not an error, since the action already happened.",
+                        "What to wait for once the action is done, instead of a fixed pause: { text }, { selector, state }, { networkIdle: true }, { download: true }, or several, e.g. { text: \"Added to cart\" } or { selector: \".spinner\", state: \"hidden\" }. A wait that runs out is reported in the result, not an error, since the action already happened.",
                     ),
                     (
                         "selector",
@@ -7416,7 +7544,7 @@ fn tool_defs() -> Vec<Tool> {
                     (
                         "waitFor",
                         &wait_after_t,
-                        "What to wait for once the action is done, instead of a fixed pause: { text }, { selector, state }, { networkIdle: true }, or several, e.g. { text: \"Added to cart\" } or { selector: \".spinner\", state: \"hidden\" }. A wait that runs out is reported in the result, not an error, since the action already happened.",
+                        "What to wait for once the action is done, instead of a fixed pause: { text }, { selector, state }, { networkIdle: true }, { download: true }, or several, e.g. { text: \"Added to cart\" } or { selector: \".spinner\", state: \"hidden\" }. A wait that runs out is reported in the result, not an error, since the action already happened.",
                     ),
                     (
                         "key",

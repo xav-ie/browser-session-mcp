@@ -53,7 +53,10 @@ bot check and `"login"` a sign-in form: hand those to a person with
   **This is your primary way to understand a page** — cheap, structured, and
   what you use to find elements and build selectors.
 - `take_screenshot({ sessionId, fullPage? })` — PNG (base64). Use when you need
-  to *see* layout/visuals, not to locate elements.
+  to *see* layout/visuals, not to locate elements. `format: "pdf"` saves the
+  page as a PDF file and returns its `path`.
+- Downloads: a click, key press or navigate that downloads a file returns it
+  in `downloads` with its `path`; `waitFor: { download: true }` waits for it.
 
 **Interaction** (all trusted CDP input)
 - `click({ sessionId, selector | x,y, timeout? })` — by **CSS selector** (or raw

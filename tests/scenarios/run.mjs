@@ -48,6 +48,12 @@ const server = http.createServer((req, res) => {
   }
   // An image that never finishes, holding back a page's load event.
   if (name === "never.png") return;
+  // A file sent as an attachment, which downloads instead of showing.
+  if (name === "receipt.csv") {
+    res.writeHead(200, { "content-type": "text/csv", "content-disposition": 'attachment; filename="receipt.csv"' });
+    res.end("date,total\n2026-11-30,42.00\n");
+    return;
+  }
   // An API that takes a while, for pages that fill themselves in.
   if (name === "slow.json") {
     setTimeout(() => res.writeHead(200, { "content-type": "application/json" }).end('{"count":12}'), 800);
@@ -321,6 +327,37 @@ const SCENARIOS = [
       const sessionId = await session({ stealth: true });
       const s = await call("configure_session", { sessionId });
       expect(s.stealth === true, `the session opened with stealth on: ${JSON.stringify(s)}`);
+    },
+  },
+  {
+    id: "downloads",
+    about: "A click that downloads a file reports where it was saved, and a navigate to a file downloads it instead of failing",
+    async run({ call, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: `${SITE}/downloads.html` });
+      const r = await call("click", { sessionId, selector: "#receipt", waitFor: { download: true } });
+      const d = r.downloads?.[0];
+      expect(d?.state === "completed" && d.name === "receipt.csv", `the click reports the file: ${JSON.stringify(r.downloads)}`);
+      expect(readFileSync(d.path, "utf8").includes("42.00"), `the file is on the host at ${d.path}`);
+      const nav = await call("navigate", { sessionId, url: `${SITE}/receipt.csv` });
+      const again = nav.downloads?.[0];
+      expect(again?.state === "completed" && again.name !== "receipt.csv" && again.name.startsWith("receipt"),
+        `a navigate to the file downloads it under a free name: ${JSON.stringify(nav)}`);
+      expect(nav.url.endsWith("/downloads.html"), `the tab stays on the page: ${nav.url}`);
+      const quiet = await call("click", { sessionId, selector: "h1" });
+      expect(!quiet.downloads, `a download is reported once: ${JSON.stringify(quiet.downloads)}`);
+    },
+  },
+  {
+    id: "page-pdf",
+    about: "take_screenshot with format pdf prints the page to a PDF file",
+    async run({ call, raw, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: `${SITE}/downloads.html` });
+      const r = await call("take_screenshot", { sessionId, format: "pdf" });
+      expect(r.path?.endsWith(".pdf") && readFileSync(r.path).toString("latin1", 0, 5) === "%PDF-", `a PDF file: ${JSON.stringify(r)}`);
+      const bad = await raw("take_screenshot", { sessionId, format: "pdf", fullPage: true });
+      expect(bad.isError && text(bad).includes("`fullPage` is for PNG"), `PNG options are refused: ${text(bad)}`);
     },
   },
   {

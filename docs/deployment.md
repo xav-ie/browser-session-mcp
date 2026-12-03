@@ -110,6 +110,7 @@ install steps (drop the binary in `/usr/local/bin`, the units in
 | `MCP_HTTP_TOKEN` | — | bearer token every HTTP request must carry; unset accepts any request |
 | `TAKEOVER_BASE_URL` | — | public URL of the takeover daemon; without it `request_human_takeover` errors |
 | `TYPESAFE_API_KEY` | — | enables [Jev](jev.md) element picking on click/type/press_key (`jev:` goals plus the automatic fallback that retries selectors matching nothing as CSS) and the `act` goal loop; without it, plain CSS only |
+| `CHROME_DOWNLOADS_DIR` | `$STATE_DIR/downloads` | where Chrome saves the sessions' downloads, as Chrome sees it. The server reads them at `$STATE_DIR/downloads`, so when Chrome runs in a container mount that folder into it at this path (and let Chrome's user write it); otherwise downloads are reported by Chrome's own path |
 | `JEV_MODEL` | `jev-1.14.0` | pinned Jev model; upgrade deliberately, don't ride `jev-latest` |
 | `JEV_BASE_URL` | `https://api.typesafe.ai` | any `/v1/systemone`-compatible carrier (Vercel AI Gateway, OpenRouter, Cloudflare) |
 | `JEV_TIMEOUT_MS` | `10000` | per-request timeout for Jev calls |

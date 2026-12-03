@@ -275,6 +275,7 @@ async fn element_box(relay: &mut Relay, node: &Value) -> Result<(f64, f64, f64, 
 }
 
 async fn screenshot(relay: &mut Relay, args: &JsonObject, token: &str) -> Result<CallToolResult> {
+    unsupported(args, &["format"])?;
     let full = args
         .get("fullPage")
         .and_then(Value::as_bool)
@@ -357,6 +358,7 @@ fn page_offset(metrics: &Value) -> (f64, f64) {
 }
 
 async fn click(relay: &mut Relay, args: &JsonObject) -> Result<CallToolResult> {
+    unsupported(args, &["waitFor"])?;
     let (before, _) = where_now(relay).await?;
     let (x, y, label) = if let Some(sel) = arg_str(args, "selector") {
         let timeout = args.get("timeout").and_then(Value::as_u64).unwrap_or(5_000);
