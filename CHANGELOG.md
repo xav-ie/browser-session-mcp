@@ -1,4 +1,140 @@
 # Changelog
+## 0.2.1 (2026-12-03)
+
+### Features
+
+#### Whole-pixel mouse, and bot checks that clear themselves
+
+- Humanized mouse moves, presses and wheel events land on whole device
+  pixels, as a real mouse's do; they used to report fractional positions,
+  which a page watching input can tell from a person's.
+- `navigate` waits up to 8 s (within its `timeout`) for a bot check that
+  passes the browser on by itself, as DataDome's interstitial and
+  Cloudflare's "Just a moment" often do, and reports the page behind it.
+  One that doesn't clear is still reported `blocked: "challenge"`.
+
+#### Downloads and PDFs
+
+- Each session saves the files its pages download under
+  `$STATE_DIR/downloads/<sessionId>/`, by the name the site gives them
+  (numbered when taken), and keeps them after it closes. `click`, `tap`,
+  `press_key` and `navigate` report the session's new downloads in
+  `downloads`, each with its `path`, `name`, `bytes` and `state`.
+- `navigate` to a file the site sends as an attachment succeeds and reports
+  the file, instead of failing with net::ERR_ABORTED.
+- `waitFor: { download: true }` on an action waits for the download it
+  starts to finish.
+- `take_screenshot` with `format: "pdf"` prints the page to a PDF file and
+  returns its `path`.
+- `CHROME_DOWNLOADS_DIR` names the downloads folder as Chrome sees it, for a
+  Chrome in a container.
+
+#### Clicks that say why they missed, and leaner snapshots
+
+- A click on an element that is hidden, has no size, is see-through or is
+  clipped by a folded section says so and names what clips it, instead of
+  blaming whatever sits at the point. When something covers only part of
+  the target (a badge, a sticky bar), the click aims at a clear part of it.
+- `take_snapshot` leaves out per-line text boxes and empty wrappers, and
+  takes a `selector` to show one part of the page.
+- `wait_for` and `navigate` find `text` inside open shadow roots, where web
+  components such as Home Assistant's cards keep it.
+- `open_browser_session` takes `stealth`, as `configure_session` does.
+
+#### Faster navigation that says what the page is, and read that never comes back empty
+
+- `navigate` to a URL that differs only in its `#fragment` returns at once
+  instead of timing out after 30 s, the same URL again loads the page again,
+  and `reload: true` reloads it. A navigation that timed out no longer holds
+  up the next one in the tab.
+- `navigate` stops after 15 s by default. A page that is showing but still
+  loading (a hung image or tracker) comes back with `stillLoading` instead of
+  an error, and `waitUntil: "domcontentloaded"` returns without waiting for
+  images. A failed load names the session, which stays open.
+- `navigate` returns the page's `title`, the HTTP `status` of its document and
+  `blocked: "challenge" | "login"` for a bot check or a sign-in form.
+- `networkidle` waits no longer count requests open over 5 s (long polls,
+  trackers that never answer).
+- `read` returns the closest three passages with `closest: true` when none
+  looks relevant, cuts a passage that doesn't fit instead of dropping it,
+  waits up to 5 s for a page with no text yet, and says what it returned in a
+  new `note` field.
+
+#### Wait for the page after an action, and sessions that say where they went
+
+- `click`, `tap` and `press_key` take `waitFor` (`{ text }`, `{ selector, state }`
+  or `{ networkIdle: true }`) and return once the page has settled, instead of
+  a fixed pause before reading it. A wait that runs out is reported in the
+  result, not an error, since the action already happened.
+- `wait_for` takes `state` with `selector`: `visible` waits for a match that
+  shows, `hidden` until none shows (a spinner or a dialog gone).
+- `list_browser_sessions` gives each session's `name`, `createdAt` and
+  `lastUsedAt`.
+- A call on a session that is gone says why: closed by the idle reaper (and
+  when), lost from Chrome, or unknown.
+- The reaper saves a named session's login under its name before closing it,
+  so the next `open_browser_session` with that name gets it back.
+
+#### Sessions are in stealth by default
+
+- New sessions open in stealth: the listener never turns on CDP's Runtime in
+  their tabs, so pages never see the `Runtime.enable` tell. Kasada (Hyatt)
+  blocked every session without it. Console capture now needs
+  `stealth: false`, on `open_browser_session` or `configure_session`; it
+  starts about 2 s after it's set. `list_console_messages` on a stealth
+  session says capture is off instead of returning a list that reads as no
+  errors. Network logs are recorded either way.
+- `evaluate` and `wait_for`'s `expression` always run in the page's main
+  world, so page globals such as `window.dataLayer` are readable in stealth
+  sessions too. A plain `Runtime.evaluate` needs no `Runtime.enable`.
+- `navigate` treats a near-empty 403, 429 or 503 page (Akamai's first-visit
+  "Error Page", Kasada's 429) as a bot check: it waits up to 8 s for it to let
+  the browser through, and reports it as `blocked` if it doesn't. A session
+  without stealth is told stealth may pass it.
+
+#### A takeover link holds the session only while its page is open
+
+- Calls on a session are held only while the person has the takeover page
+  open, not from the moment a link is issued. A link nobody has opened yet,
+  or whose page was closed, leaves the session to the agent.
+- While the page is open, `take_screenshot`, `take_snapshot` and
+  `list_pages` still work, so the agent can see how far the person got.
+- `close_browser_session` ends a takeover link still out on the session, so
+  a leaked session can be closed once nobody has its page open. While the
+  page is open it waits like any call that acts, so the agent can never pull
+  the session out from under the person.
+- `await_human_takeover` returns `opened`, false until someone loads the
+  link, and the page's current `url` and `title` on every call, not only
+  once the person is done.
+
+### Fixes
+
+#### Fewer headless tells
+
+- The NixOS module starts Chrome with a mouse: headless Chrome reported no
+  pointing device (`(pointer: fine)` and `(hover: hover)` false), which no
+  desktop browser does. DataDome's check (Etsy search) blocked every headless
+  session for it, and passes them with the mouse set.
+- Cross-site iframes get the session's User-Agent and client hints too. A bot
+  check running in its own frame saw empty `bitness` and `fullVersionList`.
+- Client hints report `bitness`, `wow64` and the full version as real Chrome
+  does; the full version was dropped on the way to Chrome and read as empty.
+
+#### The agent doc's tool reference is generated
+
+The navigator agent doc ends with a tool reference rendered from the tools'
+own definitions (`plugin/agents/tool-reference.md`), so it lists every tool
+and parameter as the server has them. A test fails when it is stale.
+
+#### Copy in a takeover lands on the person's clipboard
+
+A site's Copy button clicked in a takeover, and ⌘C / Ctrl+C (or ⌘X /
+Ctrl+X) on a selection, now put the text on the clipboard of the person's
+own device, with a "copied" toast. Before, the text went to the remote
+Chrome's clipboard and the button seemed to do nothing. While the person has
+control, the takeover page keeps a small hook in the tab that records what
+the page copies; copies inside cross-origin frames aren't caught.
+
 ## 0.2.0 (2026-11-30)
 
 ### Breaking Changes
