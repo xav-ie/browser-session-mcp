@@ -207,11 +207,15 @@ impl SessionManager {
         self.page_targets().await.map(|_| ())
     }
 
+    /// Open a session. With `stealth`, its flag is written before its first
+    /// tab exists, so the listener never turns on Runtime there, not even for
+    /// the moment between the tab appearing and the flag.
     pub async fn open(
         &self,
         viewport: Option<Viewport>,
         use_mobile_ua: bool,
         custom_ua: Option<&str>,
+        stealth: bool,
     ) -> Result<SessionInfo> {
         let mut override_ = user_agent::resolve(&self.browser, use_mobile_ua).await?;
         if let Some(ua) = custom_ua {
@@ -246,6 +250,13 @@ impl SessionManager {
             .await
             .context("Target.createBrowserContext")?;
         let session_id = ctx_id.inner().to_string();
+
+        if stealth {
+            if let Err(err) = crate::takeover::set_stealth(&session_id, true).await {
+                self.cleanup_failed_open(&session_id, ctx_id).await;
+                return Err(err);
+            }
+        }
 
         self.state
             .set_user_agent_override(&session_id, &override_)
@@ -309,6 +320,7 @@ impl SessionManager {
     async fn cleanup_failed_open(&self, session_id: &str, ctx_id: BrowserContextId) {
         let _ = self.browser.dispose_browser_context(ctx_id).await;
         self.state.forget(session_id).await;
+        let _ = crate::takeover::set_stealth(session_id, false).await;
     }
 
     /// The name a session was opened with, if any.
@@ -352,6 +364,8 @@ impl SessionManager {
             .await
             .context("Target.disposeBrowserContext")?;
         self.state.forget(session_id).await;
+        // Its stealth flag would otherwise outlive it, one file per session.
+        let _ = crate::takeover::set_stealth(session_id, false).await;
         {
             let mut reg = self.tabs.lock().await;
             reg.order.remove(session_id);

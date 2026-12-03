@@ -106,6 +106,7 @@ pub async fn run() -> Result<()> {
                 sessions.remove(session_id);
                 let _ = remove_session(&sessions_dir, session_id).await;
                 let _ = writer.close_session(session_id).await;
+                let _ = crate::takeover::set_stealth(session_id, false).await;
                 if let Err(err) = record_reaped(session_id).await {
                     eprintln!("Failed to note a reaped session: {err:#}");
                 }

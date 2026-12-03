@@ -145,16 +145,18 @@ A click takes about half a second more than with humanize off, and typing
 
 ### The stealth toggle
 
-`configure_session({ sessionId, stealth: true/false })` trades capture for
-invisibility per session:
+Sessions open in stealth: the listener never turns on the CDP `Runtime`
+domain in their tabs, so pages never see the `Runtime.enable` tell some bot
+detection (Kasada) looks for. Its only cost is console capture, which
+`stealth: false` (on `open_browser_session` or `configure_session`) turns on:
 
 | | console capture | `evaluate` runs in | CDP `Runtime.enable` tell |
 |---|---|---|---|
-| stealth **off** (default) | ✅ on | main world (reads `window.dataLayer`, `__NEXT_DATA__`, …) | present |
-| stealth **on** | ❌ off | isolated world (DOM/navigator only) | absent |
+| stealth **on** (default) | ❌ off (`list_console_messages` says so) | main world (reads `window.dataLayer`, `__NEXT_DATA__`, …) | absent |
+| stealth **off** | ✅ on, from about 2 s after it's set | main world | present |
 
-Typical flow for a bot-gated page: `stealth: true` → `navigate` past the
-gate → `stealth: false` → `evaluate` to read page globals.
+`evaluate` is a plain `Runtime.evaluate`, which needs no `Runtime.enable`, so it
+adds no tell either way. Network logs are recorded in both.
 
 ## Throttling and init scripts
 

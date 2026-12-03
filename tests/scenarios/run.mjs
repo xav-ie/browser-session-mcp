@@ -46,6 +46,19 @@ const server = http.createServer((req, res) => {
     res.writeHead(403, { "content-type": "text/html" }).end(`<title>Just a moment...</title><p>Checking if the site connection is secure</p>${next}`);
     return;
   }
+  // Bare refusals that run a script and then let a browser through, as
+  // Kasada's 429 and Akamai's first-visit 403 "Error Page" do: one whose
+  // content arrives in place, and one that never lets it through.
+  if (name === "refusal-clears") {
+    res.writeHead(429, { "content-type": "text/html" }).end(
+      "<title></title><script>setTimeout(() => { document.title = 'Hotels'; document.body.innerHTML = '<h1>Hotels in Boston</h1><p>' + 'Rooms with a view of the harbor, close to the waterfront and the old town. '.repeat(6) + '</p>'; }, 1500)</script>",
+    );
+    return;
+  }
+  if (name === "refusal-stays") {
+    res.writeHead(403, { "content-type": "text/html" }).end("<title>Error Page</title><p>Sorry.</p>");
+    return;
+  }
   // An image that never finishes, holding back a page's load event.
   if (name === "never.png") return;
   // A file sent as an attachment, which downloads instead of showing.
@@ -279,6 +292,10 @@ const SCENARIOS = [
       expect(!cleared.blocked && cleared.url.endsWith("/home.html") && cleared.status === 200, `the cleared check reports the page behind it: ${JSON.stringify(cleared)}`);
       const stays = await call("navigate", { sessionId, url: `${SITE}/check-stays`, timeout: 4000 });
       expect(stays.blocked === "challenge" && stays.status === 403, `a check that stays is blocked: ${JSON.stringify(stays)}`);
+      const refused = await call("navigate", { sessionId, url: `${SITE}/refusal-clears` });
+      expect(!refused.blocked && refused.title === "Hotels", `a bare 429 whose content arrives is waited out: ${JSON.stringify(refused)}`);
+      const errorPage = await call("navigate", { sessionId, url: `${SITE}/refusal-stays`, timeout: 4000 });
+      expect(errorPage.blocked === "challenge" && errorPage.status === 403, `a bare 403 "Error Page" is blocked: ${JSON.stringify(errorPage)}`);
     },
   },
   {
@@ -322,11 +339,41 @@ const SCENARIOS = [
   },
   {
     id: "stealth-at-open",
-    about: "open_browser_session takes stealth, as configure_session does",
+    about: "Sessions open in stealth unless asked not to, and evaluate reads page globals either way",
     async run({ call, session }) {
-      const sessionId = await session({ stealth: true });
-      const s = await call("configure_session", { sessionId });
-      expect(s.stealth === true, `the session opened with stealth on: ${JSON.stringify(s)}`);
+      const plain = await session();
+      expect((await call("configure_session", { sessionId: plain })).stealth === true, "a new session is in stealth");
+      const off = await session({ stealth: false });
+      expect((await call("configure_session", { sessionId: off })).stealth === false, "stealth: false opens one without");
+      for (const sessionId of [plain, off]) {
+        await call("navigate", { sessionId, url: `${SITE}/cdp-probe.html` });
+        const v = await js(call, sessionId, "window.__appData.plan");
+        expect(v === "pro", `evaluate reads a page global in the page's main world: ${v}`);
+      }
+      const log = await call("list_console_messages", { sessionId: plain });
+      expect(log.note?.includes("Console capture is off"), `the console log says why it's empty: ${JSON.stringify(log).slice(0, 200)}`);
+    },
+  },
+  {
+    id: "stealth-hides-runtime",
+    about: "A stealth session never has CDP's Runtime on, so it captures no console; one without stealth captures it",
+    async run({ call, session }) {
+      if (!LAN_SITE) throw new Skipped("no non-loopback address to serve the page on");
+      // The listener is what turns Runtime on, for console capture.
+      const listener = spawn(mcpBin, ["listener"], { env: { ...process.env, STATE_DIR: stateDir }, stdio: "ignore" });
+      try {
+        await new Promise((r) => setTimeout(r, 1500));
+        const hidden = await session();
+        const shown = await session({ stealth: false });
+        for (const sessionId of [hidden, shown]) await call("navigate", { sessionId, url: `${LAN_SITE}/cdp-probe.html` });
+        await call("wait_for", { sessionId: hidden, ms: 2500 });
+        const quiet = await call("list_console_messages", { sessionId: hidden });
+        expect(quiet.messages.length === 0 && quiet.note?.includes("stealth"), `stealth captures nothing, and says why: ${JSON.stringify(quiet).slice(0, 200)}`);
+        const log = await call("list_console_messages", { sessionId: shown });
+        expect(!log.note && log.messages.some((m) => m.text.includes("probe tick")), `without stealth the console is captured: ${JSON.stringify(log).slice(0, 200)}`);
+      } finally {
+        listener.kill();
+      }
     },
   },
   {

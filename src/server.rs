@@ -287,13 +287,14 @@ impl BrowserSessionServer {
             }
         }
         let custom_ua = optional_str(&args, "userAgent").or(device.and_then(|d| d.user_agent));
-        let info = sessions.open(viewport, use_mobile, custom_ua).await?;
+        // Stealth unless asked otherwise: the listener then never turns on
+        // Runtime, the CDP tell bot detection (Kasada) looks for.
+        let info = sessions
+            .open(viewport, use_mobile, custom_ua, stealth.unwrap_or(true))
+            .await?;
         // Humanized input is the default; only turning it off is recorded.
         if humanize == Some(false) {
             takeover::set_humanize(&info.session_id, false).await?;
-        }
-        if let Some(on) = stealth {
-            self.set_stealth(&info.session_id, on).await?;
         }
         let Some(name) = name else {
             return Ok(ok_text_struct(
@@ -595,9 +596,16 @@ impl BrowserSessionServer {
                     note.push_str(&format!(" A bot check cleared itself after {secs:.1}s."));
                     report = now;
                 }
-                None => note.push_str(&format!(
-                    " It was still a bot check after waiting {secs:.1}s for it to clear."
-                )),
+                None => {
+                    note.push_str(&format!(
+                        " It was still a bot check after waiting {secs:.1}s for it to clear."
+                    ));
+                    // Some checks (Kasada) see the CDP Runtime tell a session
+                    // without stealth has.
+                    if !takeover::is_stealth(&session_id).await {
+                        note.push_str(" This session isn't in stealth; one opened with stealth (the default) may pass it.");
+                    }
+                }
             }
         }
         let resolved_url = match report.url.clone() {
@@ -1851,22 +1859,19 @@ impl BrowserSessionServer {
             }));
         }
         if let Some(expr) = expression {
-            // Run like `evaluate` (main world, or isolated on stealth
-            // sessions), until the value is truthy.
-            let stealth = takeover::is_stealth(&session_id).await;
+            // Run like `evaluate` (the page's main world, or the frame's),
+            // until the value is truthy.
             let frame = match optional_str(&args, "frame") {
                 Some(f) => Some(frame_by_url(&page, f).await?),
                 None => None,
             };
-            let wrapped = wrap_expression(&page, &expr, stealth || frame.is_some()).await?;
+            let wrapped = wrap_expression(&page, &expr, frame.is_some()).await?;
             let last = std::sync::Mutex::new(Value::Null);
             let (last, page, wrapped, frame) = (&last, &page, &wrapped, &frame);
             let found = wait_until(
                 || async move {
                     let v = if let Some(frame) = frame {
                         crate::frames::eval(frame, wrapped).await
-                    } else if stealth {
-                        iso_eval_function(page, wrapped).await
                     } else {
                         main_world_eval(page, wrapped).await
                     }
@@ -1907,22 +1912,16 @@ impl BrowserSessionServer {
             Some(idx) => sessions.page_at(&session_id, idx as usize).await?,
             None => sessions.active_page(&session_id).await?,
         };
-        // Main world by default — so `window.dataLayer`, `__NEXT_DATA__`, and
-        // other page-author globals are readable. Only stealth sessions
-        // (console-capture toggled OFF → stealth flag present) fall back to an
-        // isolated world, which is invisible to page scripts but can't see those
-        // globals. The session already exposes Runtime via the listener when not
-        // in stealth, so main-world execution costs no extra detectability there.
-        let stealth = takeover::is_stealth(&session_id).await;
+        // The page's main world, so `window.dataLayer`, `__NEXT_DATA__` and
+        // other page-author globals are readable, stealth or not: a plain
+        // `Runtime.evaluate` needs no `Runtime.enable`, so it adds no tell.
         let frame = match optional_str(&args, "frame") {
             Some(f) => Some(frame_by_url(&page, f).await?),
             None => None,
         };
-        let wrapped = wrap_expression(&page, &expression, stealth || frame.is_some()).await?;
+        let wrapped = wrap_expression(&page, &expression, frame.is_some()).await?;
         let value = if let Some(frame) = &frame {
             crate::frames::eval(frame, &wrapped).await
-        } else if stealth {
-            iso_eval_function(&page, &wrapped).await
         } else {
             main_world_eval(&page, &wrapped).await
         }
@@ -2255,7 +2254,12 @@ impl BrowserSessionServer {
             },
         )
         .await?;
-        let body = if entries.is_empty() {
+        // A stealth session captures none, and an empty list would read as
+        // "no errors": say why instead.
+        let note = takeover::is_stealth(&session_id)
+            .await
+            .then(|| CONSOLE_OFF_NOTE.to_string());
+        let mut body = if entries.is_empty() {
             "(no console messages)".to_string()
         } else {
             entries
@@ -2267,6 +2271,9 @@ impl BrowserSessionServer {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        if let Some(n) = &note {
+            body = format!("{n}\n\n{body}");
+        }
         let messages = entries
             .into_iter()
             .filter_map(|e| match e {
@@ -2274,7 +2281,7 @@ impl BrowserSessionServer {
                 _ => None,
             })
             .collect();
-        Ok(ok_text_struct(body, ConsoleOut { messages }))
+        Ok(ok_text_struct(body, ConsoleOut { messages, note }))
     }
 
     async fn list_network_requests(&self, args: JsonObject) -> Result<Structured<NetworkOut>> {
@@ -3012,7 +3019,14 @@ struct VisitsOut {
 #[derive(Serialize, JsonSchema)]
 struct ConsoleOut {
     messages: Vec<logs::ConsoleEntry>,
+    /// Why the list may be empty: console capture is off in stealth
+    /// sessions, which is the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
+
+/// What `list_console_messages` says on a stealth session.
+const CONSOLE_OFF_NOTE: &str = "Console capture is off: this session is in stealth (the default), so the page's console messages and uncaught errors aren't recorded. configure_session({ sessionId, stealth: false }) turns capture on within about 2 s, for messages from then on, at the cost of a CDP tell some bot detection (Kasada) sees. Network logs are recorded either way.";
 
 #[derive(Serialize, JsonSchema)]
 struct NetworkOut {
@@ -3051,9 +3065,9 @@ impl SessionSettingsOut {
 /// What turning stealth on or off trades away.
 fn stealth_note(enabled: bool) -> &'static str {
     if enabled {
-        "Stealth ON: listener Runtime disabled — no CDP Runtime.enable tell (passes CDP-based bot detection), but console capture is off and `evaluate` runs in an isolated world (can't read page globals like window.dataLayer). Load/navigate pages in this mode to pass bot gates."
+        "Stealth on: the page never sees Runtime enabled (the CDP tell bot detection such as Kasada looks for), and console messages aren't captured. evaluate still runs in the page's main world. Network logs are unaffected."
     } else {
-        "Stealth OFF: listener Runtime enabled — console capture on and `evaluate` runs in the main world (reads window.dataLayer etc.), but the CDP Runtime.enable tell is present (may be bot-flagged on a fresh page load)."
+        "Stealth off: console messages and uncaught errors are captured from about 2 s from now, and the CDP Runtime.enable tell is present, so bot detection may flag the session (Kasada blocks it)."
     }
 }
 
@@ -3485,12 +3499,12 @@ async fn raw_call(
 /// throws, yet none of the input runs (it can't run twice, and a runtime
 /// `SyntaxError` like `JSON.parse('x')` isn't mistaken for a parse failure).
 /// `Runtime.compileScript` would be cleaner but requires `Runtime.enable`.
-async fn wrap_expression(page: &Page, expression: &str, stealth: bool) -> Result<String> {
+async fn wrap_expression(page: &Page, expression: &str, isolated: bool) -> Result<String> {
     let trimmed = expression.trim().trim_end_matches(';').trim_end();
     // Newlines so a trailing `// comment` can't swallow the closing paren.
     let body = format!("return (\n{trimmed}\n);");
     let probe = format!("function() {{ return true; async function probe() {{ {body} }} }}");
-    let parses = if stealth {
+    let parses = if isolated {
         iso_eval_function(page, &probe).await
     } else {
         main_world_eval(page, &probe).await
@@ -7035,7 +7049,7 @@ fn tool_defs() -> Vec<Tool> {
                     (
                         "stealth",
                         &bool_t,
-                        "Start with stealth on (true) or off (false), as configure_session's `stealth` sets it: on hides the CDP Runtime.enable tell from bot detection, but turns console capture off and runs `evaluate` in an isolated world. Default: the server's default; configure_session changes it later.",
+                        "Stealth, on by default: the page never sees the CDP Runtime.enable tell that bot detection (Kasada) looks for. `false` captures the page's console messages and uncaught errors (list_console_messages) at the cost of that tell. evaluate runs in the page's main world either way, and network logs are recorded either way. configure_session changes it later.",
                     ),
                     (
                         "humanize",
@@ -7762,7 +7776,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "list_console_messages",
-            "List console messages (console.log, warnings, errors, uncaught exceptions) the session's pages emitted, oldest first, from the most recent `limit`. Use it to debug page errors; use list_network_requests for failed requests. Pass `visit` (a seq from list_visits) to see one page load; without it, messages from every visit are merged and `limit` keeps the newest. It reads logs and changes nothing. Empty unless the listener role is running, nothing is captured while stealth is on, and logs are deleted when the session closes.",
+            "List console messages (console.log, warnings, errors, uncaught exceptions) the session's pages emitted, oldest first, from the most recent `limit`. Use it to debug page errors; use list_network_requests for failed requests. Pass `visit` (a seq from list_visits) to see one page load; without it, messages from every visit are merged and `limit` keeps the newest. It reads logs and changes nothing. Empty unless the listener role is running. Sessions are in stealth by default, which captures nothing (the result's `note` says so): open the session with `stealth: false`, or set it with configure_session, to capture from then on. Logs are deleted when the session closes.",
             object_schema(
                 &[
                     session_id,
@@ -7814,14 +7828,14 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "configure_session",
-            "Read or change a session's settings: stealth, humanized input, CPU and network throttling, and init scripts. With only sessionId it changes nothing and returns every setting (a new session has stealth off, humanize on unless open_browser_session turned it off, no throttling and no init scripts). With any other field it applies just those fields, keeps the rest, and returns the settings that result. Every field is checked before anything changes, so a bad value changes nothing and the error names the field. Settings apply to every tab of the session, open now or opened later (popups included), until changed or the session closes.\n\nStealth: `stealth: true` disables the CDP Runtime domain (removes the Runtime.enable automation tell that anti-bot systems like Cloudflare detect); load and navigate pages in this mode to pass CDP-based bot gates. The cost is no console capture, and `evaluate` runs in an isolated world (can't read page globals like window.dataLayer). `stealth: false` brings both back, with the CDP tell. Typical flow: stealth true, navigate, stealth false, evaluate. Leave it off for sites without bot detection, and read it before evaluate or list_console_messages, whose behavior it changes.\n\nThrottling measures a page as a slow phone or connection sees it (load time, hydration, layout shift, flaky taps); it is in place when this returns, so navigate right after. Typical mid-range phone: cpuThrottlingRate 4 with network \"slow4g\" and useMobileUA on open_browser_session. cpuThrottlingRate 1 and network \"off\" stop throttling.\n\nInit scripts run JavaScript at the start of every page load, before any of the page's own scripts, in the page's main world (the page sees what they define). Use them to record timings or DOM changes from the very first moment of a load (a MutationObserver, PerformanceObserver or console hook writing to a window global you read later with evaluate), or to stub an API before the page uses it. They take effect from each tab's next navigation, not the page already loaded. `addInitScripts` returns their ids in `addedInitScripts`; `removeInitScripts` takes ids from `initScripts`, and fails on an id the session doesn't have. Throttling and init scripts need the listener role, and fail if no tab confirms within 5s.",
+            "Read or change a session's settings: stealth, humanized input, CPU and network throttling, and init scripts. With only sessionId it changes nothing and returns every setting (a new session has stealth on unless open_browser_session turned it off, humanize on unless open_browser_session turned it off, no throttling and no init scripts). With any other field it applies just those fields, keeps the rest, and returns the settings that result. Every field is checked before anything changes, so a bad value changes nothing and the error names the field. Settings apply to every tab of the session, open now or opened later (popups included), until changed or the session closes.\n\nStealth (on by default) keeps the CDP Runtime domain off, so the page never sees the Runtime.enable tell bot detection such as Kasada looks for. Its only cost is console capture: `stealth: false` records the page's console messages and uncaught errors (list_console_messages) from about 2 s later, with the tell present. evaluate runs in the page's main world and network logs are recorded either way.\n\nThrottling measures a page as a slow phone or connection sees it (load time, hydration, layout shift, flaky taps); it is in place when this returns, so navigate right after. Typical mid-range phone: cpuThrottlingRate 4 with network \"slow4g\" and useMobileUA on open_browser_session. cpuThrottlingRate 1 and network \"off\" stop throttling.\n\nInit scripts run JavaScript at the start of every page load, before any of the page's own scripts, in the page's main world (the page sees what they define). Use them to record timings or DOM changes from the very first moment of a load (a MutationObserver, PerformanceObserver or console hook writing to a window global you read later with evaluate), or to stub an API before the page uses it. They take effect from each tab's next navigation, not the page already loaded. `addInitScripts` returns their ids in `addedInitScripts`; `removeInitScripts` takes ids from `initScripts`, and fails on an id the session doesn't have. Throttling and init scripts need the listener role, and fail if no tab confirms within 5s.",
             object_schema(
                 &[
                     session_id,
                     (
                         "stealth",
                         &bool_t,
-                        "true turns stealth on, false turns it off.",
+                        "true turns stealth on (the default); false turns console capture on, with the CDP tell some bot detection sees.",
                     ),
                     (
                         "humanize",
