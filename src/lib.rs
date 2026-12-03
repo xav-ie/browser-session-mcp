@@ -64,6 +64,7 @@ pub mod frames;
 pub mod guest;
 pub mod guest_tools;
 pub mod humanize;
+pub mod items;
 pub mod jev;
 pub mod listener;
 pub mod logs;

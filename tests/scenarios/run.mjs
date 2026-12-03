@@ -361,6 +361,30 @@ const SCENARIOS = [
     },
   },
   {
+    id: "read-items",
+    about: "read lists a page's repeated items (product cards, search results) with links, prices and decoded redirects, not its menu or footer",
+    async run({ call, raw, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: `${SITE}/listing.html` });
+      const r = await call("read", { sessionId, items: true });
+      expect(r.items?.length === 4, `the four cards, not the menu or footer: ${JSON.stringify(r.items)}`);
+      const first = r.items[0];
+      expect(first.text.startsWith("Green wool runner") && first.price === "$59.00" && first.href === `${SITE}/p/1` && first.image === "Green wool runner",
+        `a card's text, price, link and image: ${JSON.stringify(first)}`);
+      expect(r.itemSelector === "div.card.product-x1", `it names the group it picked: ${r.itemSelector}`);
+      const two = await call("read", { sessionId, items: true, maxItems: 2 });
+      expect(two.items.length === 2 && two.note.includes("raise maxItems"), `maxItems cuts the list and says so: ${two.note}`);
+      const footer = await call("read", { sessionId, items: true, selector: "footer li" });
+      expect(footer.items.length === 4 && footer.items[0].href === `${SITE}/about`, `selector picks another group: ${JSON.stringify(footer.items)}`);
+      await call("navigate", { sessionId, url: `${SITE}/search.html` });
+      const results = await call("read", { sessionId, items: true });
+      expect(results.items?.length === 3 && results.items[1].href === "https://tokio.rs/tokio/tutorial",
+        `search results with their redirects decoded: ${JSON.stringify(results.items)}`);
+      const none = await raw("read", { sessionId });
+      expect(none.isError && text(none).includes("items: true"), `without a question or items, it says what to pass: ${text(none)}`);
+    },
+  },
+  {
     id: "hidden-and-far",
     about: "A hidden button fails instead of a click at (0, 0); one far down a smooth-scrolling page is hit",
     async run({ call, raw, session }) {

@@ -1206,7 +1206,13 @@ impl BrowserSessionServer {
     async fn read(&self, args: JsonObject) -> Result<Structured<ReadOut>> {
         let sessions = self.ctx.sessions().await?;
         let session_id = required_str(&args, "sessionId")?.to_string();
-        let question = required_str(&args, "question")?.to_string();
+        if optional_bool(&args, "items").unwrap_or(false) {
+            let page = sessions.active_page(&session_id).await?;
+            return read_items(&page, &args).await;
+        }
+        let question = required_str(&args, "question")
+            .map_err(|_| anyhow!("`question` is required (or `items: true` for the page's list of results, products or links)"))?
+            .to_string();
         let max_chars = optional_u64(&args, "maxChars").unwrap_or(12_000).max(500) as usize;
         let page = sessions.active_page(&session_id).await?;
         let r = jev::read(&page, &question, max_chars).await?;
@@ -1268,6 +1274,8 @@ impl BrowserSessionServer {
                 filtered: r.filtered,
                 closest: r.closest,
                 note: summary,
+                items: None,
+                item_selector: None,
             },
         ))
     }
@@ -2882,6 +2890,69 @@ struct ReadOut {
     /// What was returned and why, in a sentence: the page returned whole,
     /// how much was kept, or why nothing was.
     note: String,
+    /// With `items: true`: the page's repeated items, in page order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    items: Option<Vec<crate::items::Item>>,
+    /// With `items: true`: a CSS selector for those items, to pass back as
+    /// `selector` to narrow them or when the wrong group was picked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item_selector: Option<String>,
+}
+
+/// `read`'s list mode: the page's repeated items as rows (see
+/// [`crate::items`]).
+async fn read_items(page: &Page, args: &JsonObject) -> Result<Structured<ReadOut>> {
+    let max = optional_u64(args, "maxItems").unwrap_or(50).clamp(1, 200) as usize;
+    let selector = optional_str(args, "selector");
+    let found = crate::items::read_items(page, selector, max).await?;
+    let mut text = String::new();
+    for (i, it) in found.items.iter().enumerate() {
+        text.push_str(&format!("{}. {}", i + 1, it.text));
+        if let Some(p) = &it.price {
+            text.push_str(&format!(" [{p}]"));
+        }
+        if let Some(h) = &it.href {
+            text.push_str(&format!("\n   {h}"));
+        }
+        text.push('\n');
+    }
+    let shown = found.items.len();
+    let more = if found.total > shown {
+        format!(" (the first {shown}; raise maxItems for more)")
+    } else {
+        String::new()
+    };
+    let note = match found.mode.as_str() {
+        _ if found.total == 0 => match selector {
+            Some(s) => format!("Nothing visible matches `{s}`."),
+            None => "No repeated items or links with text were found; the page may still be loading, or its content is in a frame or a canvas.".to_string(),
+        },
+        "selector" => format!("{} items match `{}`{more}.", found.total, found.selector),
+        "links" => format!(
+            "No repeated group of items was found, so here are the page's {} links outside its navigation{more}.",
+            found.total
+        ),
+        _ => format!(
+            "{} repeated items ({}){more}; pass `selector` to pick another group.",
+            found.total, found.selector
+        ),
+    };
+    Ok(ok_text_struct(
+        format!("{note}\n\n{}", text.trim_end()),
+        ReadOut {
+            text: text.trim_end().to_string(),
+            url: found.url,
+            title: found.title,
+            page_chars: 0,
+            passages: 0,
+            kept: shown,
+            filtered: false,
+            closest: false,
+            note,
+            items: Some(found.items),
+            item_selector: Some(found.selector).filter(|s| !s.is_empty()),
+        },
+    ))
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -7286,7 +7357,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "read",
-            "Read only the parts of the session's active tab that help answer a question, instead of the whole page: the page's visible text (an open dialog's, when one is showing) is split into passages of about 600 characters under their headings, the Jev decision model rates each one's relevance in parallel requests, and the relevant ones come back in page order under `## heading` lines, up to `maxChars` (a passage that doesn't fit whole is cut). When none looks relevant, the closest three come back with `closest: true`, so the result is never empty on a page with text; `note` says in a sentence what was returned and why. A long article shrinks to the few sections that matter, saving the agent's context; a page under 8,000 characters comes back whole without asking Jev. Use take_snapshot for the page's structure and controls, and read for its content. Needs TYPESAFE_API_KEY; any Jev problem is an error. It reads the page without changing it.",
+            "Read only the parts of the session's active tab that help answer a question, instead of the whole page: the page's visible text (an open dialog's, when one is showing) is split into passages of about 600 characters under their headings, the Jev decision model rates each one's relevance in parallel requests, and the relevant ones come back in page order under `## heading` lines, up to `maxChars` (a passage that doesn't fit whole is cut). When none looks relevant, the closest three come back with `closest: true`, so the result is never empty on a page with text; `note` says in a sentence what was returned and why. A long article shrinks to the few sections that matter, saving the agent's context; a page under 8,000 characters comes back whole without asking Jev. Use take_snapshot for the page's structure and controls, and read for its content. With `items: true` it lists the page's repeated items instead (search results, products, comments), each with its text, link and price, which replaces hand-written querySelectorAll scrapers. Needs TYPESAFE_API_KEY; any Jev problem is an error. It reads the page without changing it.",
             object_schema(
                 &[
                     session_id,
@@ -7300,8 +7371,23 @@ fn tool_defs() -> Vec<Tool> {
                         &pos_int_t,
                         "Most characters of passages to return, the most relevant first if they don't all fit. Default 12000.",
                     ),
+                    (
+                        "items",
+                        &bool_t,
+                        "Return the page's repeated items instead of passages: search results, product cards, comments or listings, found without naming selectors, each as { text, href, price?, image? } in `items`, redirect links (DuckDuckGo, Google, Bing) decoded. With no repeated group, the content's links. `question` isn't used in this mode. Default false.",
+                    ),
+                    (
+                        "selector",
+                        &str_t,
+                        "With `items`: a CSS selector for the items when the guess picks the wrong group (the result's `itemSelector` names the one it picked).",
+                    ),
+                    (
+                        "maxItems",
+                        &pos_int_t,
+                        "With `items`: most items to return, at most 200. Default 50.",
+                    ),
                 ],
-                &["sessionId", "question"],
+                &["sessionId"],
             ),
             ToolAnnotations::new().read_only(true).open_world(true),
         ),

@@ -171,7 +171,10 @@ and hand it straight to the user.
 - **Snapshot before you act; verify after.** Never assume page state.
 - **Reuse sessions and saved states** before creating new ones — that's where
   the login/cookie value lives.
-- **Prefer `evaluate` for bulk reads** (extracting many values) over dozens of
+- **Lists of results, products or links: `read({ sessionId, items: true })`**
+  returns each item's text, link (redirects decoded) and price, instead of a
+  hand-written `querySelectorAll(...).map(...)`; pass `selector` when it picks
+  the wrong group. Prefer `evaluate` for other bulk reads over dozens of
   individual calls.
 - **Reach for logs when something breaks** — `list_console_messages` /
   `list_network_requests` for the failing visit beat guessing.
