@@ -218,7 +218,7 @@ turns passkey prompts down, so sites fall back to a password or a code.
 - `close_tab({ sessionId, tabIndex })`
 
 **Navigation**
-- `navigate({ sessionId, url | reload, timeout?, waitUntil?, text?, settleTimeout? })` → `{ url, title, status?, blocked?, stillLoading? }`: returns after the load event (`waitUntil: "domcontentloaded"` sooner), or with `waitUntil: "networkidle"` once requests go quiet, or once `text` shows, for pages that render themselves after loading. Reports the HTTP status and `blocked: "challenge" | "login"` for a bot check or sign-in form; a hash-only change returns at once, and a page still loading after `timeout` (default 15 s) comes back with `stillLoading` instead of an error
+- `navigate({ sessionId, url | reload, timeout?, waitUntil?, text?, settleTimeout? })` → `{ url, title, status?, blocked?, stillLoading? }`: returns after the load event (`waitUntil: "domcontentloaded"` sooner), or with `waitUntil: "networkidle"` once requests go quiet, or once `text` shows, for pages that render themselves after loading. Reports the HTTP status and `blocked: "challenge" | "login"` for a bot check or sign-in form, after waiting up to 8 s for a bot check that clears itself; a hash-only change returns at once, and a page still loading after `timeout` (default 15 s) comes back with `stillLoading` instead of an error
 
 **Seeing the page**
 - `take_screenshot({ sessionId, fullPage?, selector?, scale?, save? })`: a PNG of the screen, the whole page or one element; `save` writes it under `$STATE_DIR/screenshots/<sessionId>/`, kept after the session closes, and returns `{ path, bytes }` instead, for callers that can't take an image
