@@ -27,6 +27,8 @@ import { startJevStandIn } from "./jev-answers.mjs";
 import { copyHook } from "../../frontend/src/lib/copy-hook.js";
 
 const pages = path.join(path.dirname(fileURLToPath(import.meta.url)), "pages");
+// Requests per path, for the pages that count them.
+const hits = {};
 const server = http.createServer((req, res) => {
   const name = path.basename(new URL(req.url, "http://x").pathname) || "home.html";
   // An API answering with a token and a cookie, for the network log.
@@ -59,6 +61,19 @@ const server = http.createServer((req, res) => {
   }
   if (name === "refusal-stays") {
     res.writeHead(403, { "content-type": "text/html" }).end("<title>Error Page</title><p>Sorry.</p>");
+    return;
+  }
+  // Akamai's first visit: a bare 403 that sets the cookie its next request
+  // needs, then the content once the cookie comes back; and one that refuses
+  // every time. Each counts its requests, so a scenario can see how often
+  // navigate asked.
+  if (name === "cookie-check" || name === "cookie-check-stays") {
+    hits[name] = (hits[name] ?? 0) + 1;
+    if (name === "cookie-check" && /(^|;\s*)_abck=passed/.test(req.headers.cookie ?? "")) {
+      res.writeHead(200, { "content-type": "text/html" }).end("<title>Tools</title><h1>Power tools</h1><p>Drills, saws and sanders.</p>");
+      return;
+    }
+    res.writeHead(403, { "content-type": "text/html", "set-cookie": "_abck=passed; Path=/" }).end("<title>Error Page</title><p>Sorry.</p>");
     return;
   }
   // An image that never finishes, holding back a page's load event.
@@ -298,6 +313,23 @@ const SCENARIOS = [
       expect(!refused.blocked && refused.title === "Hotels", `a bare 429 whose content arrives is waited out: ${JSON.stringify(refused)}`);
       const errorPage = await call("navigate", { sessionId, url: `${SITE}/refusal-stays`, timeout: 4000 });
       expect(errorPage.blocked === "challenge" && errorPage.status === 403, `a bare 403 "Error Page" is blocked: ${JSON.stringify(errorPage)}`);
+    },
+  },
+  {
+    id: "navigate-bot-check-reload",
+    about: "A 403 bot check that sets its cookie on the first visit passes on the one reload navigate gives it, and one that persists is blocked after exactly one",
+    async run({ raw, session }) {
+      const sessionId = await session();
+      const passed = await raw("navigate", { sessionId, url: `${SITE}/cookie-check`, timeout: 6000 });
+      const p = passed.structuredContent;
+      expect(!passed.isError && !p.blocked && p.status === 200 && p.title === "Tools", `the reload reaches the content: ${JSON.stringify(p)}`);
+      expect(text(passed).includes("loaded once more, and passed"), `the result says it reloaded: ${text(passed)}`);
+      expect(hits["cookie-check"] === 2, `two requests: ${hits["cookie-check"]}`);
+      const stays = await raw("navigate", { sessionId, url: `${SITE}/cookie-check-stays`, timeout: 4000 });
+      const s = stays.structuredContent;
+      expect(!stays.isError && s.blocked === "challenge" && s.status === 403, `a persisting check is blocked: ${JSON.stringify(s)}`);
+      expect(text(stays).includes("loaded once more; it still was"), `the result says it reloaded: ${text(stays)}`);
+      expect(hits["cookie-check-stays"] === 2, `exactly one reload: ${hits["cookie-check-stays"]} requests`);
     },
   },
   {
