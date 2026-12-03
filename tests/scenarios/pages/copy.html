@@ -1,0 +1,46 @@
+<!doctype html>
+<title>Invite</title>
+<!-- Copy buttons the ways sites write them: the async Clipboard API, a copy
+     after a request, the old textarea and execCommand trick, a copy handler
+     that puts its own text on the clipboard, and a ClipboardItem. -->
+<h1>Invite your team</h1>
+<p>
+  <code id="url">https://example.com/invite/7f3k</code>
+  <button id="link">Copy link</button>
+  <span id="status"></span>
+</p>
+<p><button id="later">Copy code</button></p>
+<p><button id="legacy">Copy Wi-Fi password</button></p>
+<blockquote id="quote">Tea is liquid wisdom.</blockquote>
+<p><button id="cite">Copy quote</button></p>
+<p><button id="item">Copy summary</button></p>
+<p id="note">Selected text to copy</p>
+<script>
+  const say = (t) => (document.getElementById("status").textContent = t);
+  const copied = (p) => p.then(() => say("Copied!"), (e) => say("Copy failed: " + e.name));
+  document.getElementById("link").onclick = () =>
+    copied(navigator.clipboard.writeText(document.getElementById("url").textContent));
+  document.getElementById("later").onclick = () =>
+    setTimeout(() => copied(navigator.clipboard.writeText("4821-9937")), 300);
+  document.getElementById("legacy").onclick = () => {
+    const ta = document.createElement("textarea");
+    ta.value = "WIFI-PASS-2207";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  };
+  // Quotes copy with their source, as news sites do.
+  document.addEventListener("copy", (e) => {
+    const sel = getSelection();
+    if (!sel.rangeCount || !document.getElementById("quote").contains(sel.anchorNode)) return;
+    e.clipboardData.setData("text/plain", sel.toString() + " (from Example)");
+    e.preventDefault();
+  });
+  document.getElementById("cite").onclick = () => {
+    getSelection().selectAllChildren(document.getElementById("quote"));
+    document.execCommand("copy");
+  };
+  document.getElementById("item").onclick = () =>
+    copied(navigator.clipboard.write([new ClipboardItem({ "text/plain": new Blob(["3 seats, 2 invited"], { type: "text/plain" }) })]));
+</script>

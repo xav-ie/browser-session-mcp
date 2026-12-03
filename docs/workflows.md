@@ -67,7 +67,11 @@ How it works:
    `Page.startScreencast` and forwards the human's mouse/keyboard as CDP input.
    While the person watches, the relay passes only what shows the page, so
    no click or key reaches Chrome until they take control again. The socket
-   closes when the link ends.
+   closes when the link ends. The clipboard is the person's own: a site's
+   Copy button, or ⌘C / Ctrl+C on a selection, puts the text on their
+   device (a small hook in the page records what it copies, only while
+   they have control; not inside cross-origin frames), and ⌘V / Ctrl+V
+   types their clipboard into the page.
 3. Chrome's DevTools endpoint stays on loopback, and nothing the human types
    reaches the agent; the daemon only passes CDP messages through.
 4. The person starts in control: every tool call on the session, except

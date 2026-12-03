@@ -36,16 +36,20 @@ use crate::takeover::Change;
 
 /// CDP methods the takeover page uses (frontend/src/lib/takeover.ts). Target
 /// methods are further checked or rewritten in [`Filter::inbound`], and only
-/// [`WATCH_ALLOWED`] pass while the person is watching.
+/// [`WATCH_ALLOWED`] pass while the person is watching. The page's copy hook
+/// (frontend/src/lib/copy-hook.js) is an init script, which Chrome drops when
+/// this socket closes; it can do nothing `Runtime.evaluate` can't.
 const ALLOWED: &[&str] = &[
     "Emulation.setDeviceMetricsOverride",
     "Input.dispatchKeyEvent",
     "Input.dispatchMouseEvent",
     "Input.insertText",
+    "Page.addScriptToEvaluateOnNewDocument",
     "Page.bringToFront",
     "Page.enable",
     "Page.getNavigationHistory",
     "Page.navigate",
+    "Page.removeScriptToEvaluateOnNewDocument",
     "Page.screencastFrameAck",
     "Page.startScreencast",
     "Page.stopScreencast",
@@ -518,6 +522,7 @@ mod tests {
             r#"{"id":6,"method":"Page.navigate","params":{"url":"https://example.com"}}"#,
             r#"{"id":7,"method":"Runtime.evaluate","params":{"expression":"history.back()"}}"#,
             r#"{"id":8,"method":"Target.activateTarget","params":{"targetId":"T1"}}"#,
+            r#"{"id":10,"method":"Page.addScriptToEvaluateOnNewDocument","params":{"source":"1"}}"#,
         ] {
             let err = f.inbound(bad).unwrap_err();
             assert!(err.contains("take control first"), "{bad}: {err}");

@@ -1,7 +1,10 @@
 // Takeover client: speaks CDP over a WebSocket to the takeover daemon, which
 // relays it to the tab (gated on this link's claim, filtered to the session).
-// Renders the screencast, forwards input, manages tabs, and relays vault
-// autofill. The daemon also serves this page and the /claim and /done endpoints.
+// Renders the screencast, forwards input, manages tabs, relays vault
+// autofill, and puts what the page copies on this device's clipboard. The
+// daemon also serves this page and the /claim and /done endpoints.
+
+import { copyHook } from "./copy-hook.js";
 
 // Token comes from the URL (/takeover/<token>) — no server-side templating.
 const TOKEN =
@@ -997,6 +1000,8 @@ function connect(wsUrl: string) {
     send("Target.setDiscoverTargets", { discover: true });
     focusTab();
     applyViewport();
+    hookScript = null; // went with the last socket
+    addHookScript();
     urlQueryId = send("Runtime.evaluate", {
       expression: "location.href",
       returnByValue: true,
@@ -1068,9 +1073,14 @@ function modBits(ev: MouseEvent | KeyboardEvent | WheelEvent) {
 canvas.addEventListener("mousemove", (e) => mouse("mouseMoved", e));
 canvas.addEventListener("mousedown", (e) => {
   canvas.focus();
+  if (e.button === 0) armCopy();
   mouse("mousePressed", e);
 });
-canvas.addEventListener("mouseup", (e) => mouse("mouseReleased", e));
+canvas.addEventListener("mouseup", (e) => {
+  mouse("mouseReleased", e);
+  // A click may have hit a Copy button; a slow one copies after a request.
+  if (e.button === 0) copyToDevice(takeCopy(1000), true);
+});
 canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 canvas.addEventListener(
   "wheel",
@@ -1123,6 +1133,7 @@ function pinchState() {
 function tap(ev: PointerEvent) {
   const { x, y } = toPage(ev);
   clickAt(x, y);
+  copyToDevice(takeCopy(1000), true);
 }
 canvas.addEventListener("pointerdown", (e) => {
   if (e.pointerType === "mouse") return;
@@ -1131,6 +1142,7 @@ canvas.addEventListener("pointerdown", (e) => {
   canvas.setPointerCapture(e.pointerId);
   touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
   if (touches.size === 1) {
+    armCopy(); // well before the tap's click
     gesture = {
       kind: "tap",
       sx: e.clientX,
@@ -1233,56 +1245,141 @@ function pasteText(text: string) {
   send("Input.insertText", { text });
   setStatus("pasted " + text.length + " characters");
 }
-// ⌘C / Ctrl+C copies the remote page's selection to THIS machine's clipboard
-// (text selected in an input/textarea too; never a password field's).
-const isCopyKey = (e: KeyboardEvent) =>
-  (e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "c";
-const SELECTION_JS = `(() => {
-  const a = document.activeElement;
-  if (a && (a.tagName === "TEXTAREA" || (a.tagName === "INPUT" && a.type !== "password"))
-      && typeof a.selectionStart === "number")
-    return a.value.slice(a.selectionStart, a.selectionEnd);
-  return String(getSelection());
-})()`;
-function copySelection() {
-  const text = call("Runtime.evaluate", {
-    expression: SELECTION_JS,
+// --- copy to this device -------------------------------------------------
+// A page's Copy button, or ⌘C / Ctrl+C, writes the remote Chrome's clipboard,
+// which the person never sees. copyHook (copy-hook.js) records what the page
+// copies, each press forwarded arms it, and after the click or key the text
+// the page just copied goes to THIS machine's clipboard.
+const hookJs = (op: string, ...args: unknown[]) =>
+  `(${copyHook.toString()})(${[op, ...args].map((a) => JSON.stringify(a)).join(", ")})`;
+// The hook goes into every document this tab loads while this page has
+// control, so a page that keeps a reference to writeText is covered too.
+// Chrome drops the script when this socket closes.
+let hookScript: string | null = null;
+function addHookScript() {
+  if (hookScript !== null || !control) return;
+  hookScript = "";
+  call("Page.addScriptToEvaluateOnNewDocument", { source: hookJs("install") })
+    .then((r) => {
+      const id = r?.identifier ?? null;
+      if (hookScript === "") hookScript = id;
+      // Removed while on its way.
+      else if (id)
+        send("Page.removeScriptToEvaluateOnNewDocument", { identifier: id });
+    })
+    .catch(() => (hookScript = null));
+}
+function removeHookScript() {
+  if (hookScript)
+    send("Page.removeScriptToEvaluateOnNewDocument", {
+      identifier: hookScript,
+    });
+  hookScript = null;
+}
+const armCopy = () => send("Runtime.evaluate", { expression: hookJs("arm") });
+// What the page copied, waiting up to `wait` ms for it; with `selection`, the
+// selected text (in an input or textarea too, never a password field's) when
+// the page recorded nothing.
+const takeCopy = (wait: number, selection = false) =>
+  call("Runtime.evaluate", {
+    expression: hookJs("take", wait, selection),
+    awaitPromise: true,
     returnByValue: true,
-  }).then((r) => String((r && r.result && r.result.value) || ""));
-  // A promise-valued ClipboardItem is written inside this key press, which
-  // Safari requires; the remote answer arrives a moment later.
-  const write =
-    typeof ClipboardItem !== "undefined"
-      ? navigator.clipboard.write([
+  }).then((r) => String(r?.result?.value || ""));
+
+// For a takeover page without the async Clipboard API (served over plain
+// http), or when it refuses: a selected textarea and the copy command.
+function execCopy(text: string): boolean {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+  const was = document.activeElement as HTMLElement | null;
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {}
+  ta.remove();
+  was?.focus();
+  return ok;
+}
+
+// Write the page's text to THIS machine's clipboard. Called inside the click
+// or key press: a promise-valued ClipboardItem is written right away and
+// filled in when the remote answer arrives, which Safari requires; elsewhere
+// the press's user activation outlasts the wait. A ClipboardItem whose text
+// never comes leaves the clipboard as it was. `quiet` says nothing then.
+function copyToDevice(text: Promise<string>, quiet: boolean) {
+  const some = text.then((t) => {
+    if (!t) throw new Error("empty");
+    return t;
+  });
+  const clip = navigator.clipboard;
+  const write = (
+    clip && typeof ClipboardItem !== "undefined"
+      ? clip.write([
           new ClipboardItem({
-            "text/plain": text.then((t) => {
-              if (!t) throw new Error("empty");
-              return new Blob([t], { type: "text/plain" });
-            }),
+            "text/plain": some.then(
+              (t) => new Blob([t], { type: "text/plain" }),
+            ),
           }),
         ])
-      : text.then((t) => {
-          if (!t) throw new Error("empty");
-          return navigator.clipboard.writeText(t);
-        });
-  Promise.all([text, write])
+      : clip
+        ? some.then((t) => clip.writeText(t))
+        : Promise.reject(new Error("no clipboard API"))
+  ).catch((e) =>
+    some.then((t) => {
+      if (!execCopy(t)) throw e;
+    }),
+  );
+  Promise.all([some, write])
     .then(([t]) => setStatus("copied " + t.length + " characters"))
     .catch(() =>
       text.then(
-        (t) =>
-          setStatus(
-            t ? "couldn't write the clipboard" : "nothing selected",
-            t ? "err" : "info",
-          ),
-        () => setStatus("not connected", "err"),
+        (t) => {
+          if (t) setStatus("couldn't write the clipboard", "err");
+          else if (!quiet) setStatus("nothing selected");
+        },
+        () => quiet || setStatus("not connected", "err"),
       ),
     );
 }
 
+// ⌘C / Ctrl+C and ⌘X / Ctrl+X: the page gets the key and the editing command
+// (its own copy handlers run), then what it copied, its own data or the
+// selection, comes here.
+const COPY_COMMANDS: Record<string, string> = { c: "copy", x: "cut" };
+const copyKey = (e: KeyboardEvent) =>
+  (e.metaKey || e.ctrlKey) && !e.altKey
+    ? COPY_COMMANDS[e.key.toLowerCase()]
+    : undefined;
+function copyCommand(command: string, ev: KeyboardEvent) {
+  armCopy();
+  const key = {
+    key: ev.key,
+    code: ev.code,
+    windowsVirtualKeyCode: ev.keyCode,
+    nativeVirtualKeyCode: ev.keyCode,
+    modifiers: 2, // Ctrl, as a Linux Chrome ignores Cmd
+  };
+  // Chrome runs the command on a keyDown, not on a rawKeyDown, and never runs
+  // one for the bare shortcut sent over CDP.
+  send("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    commands: [command],
+    ...key,
+  });
+  send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+  copyToDevice(takeCopy(500, true), false);
+}
+
 canvas.addEventListener("keydown", (e) => {
-  if (isCopyKey(e)) {
+  const command = copyKey(e);
+  if (command) {
     e.preventDefault();
-    copySelection();
+    copyCommand(command, e);
     return;
   }
   if (isPasteKey(e)) {
@@ -1300,7 +1397,7 @@ canvas.addEventListener("keydown", (e) => {
   keyEvent("keyDown", e);
 });
 canvas.addEventListener("keyup", (e) => {
-  if (isPasteKey(e) || isCopyKey(e)) return;
+  if (isPasteKey(e) || copyKey(e)) return;
   e.preventDefault();
   keyEvent("keyUp", e);
 });
@@ -1383,6 +1480,7 @@ function setControl(c: boolean) {
   if (!c) hidePopovers();
   if (changed && c) {
     focusTab();
+    addHookScript();
     canvas.focus();
   }
   if (changed)
@@ -1416,8 +1514,14 @@ controlBtn.addEventListener("click", async () => {
   const want = !control;
   controlBtn.disabled = true;
   setStatus(want ? "taking control…" : "handing back to the agent…", "pending");
+  // Pages the agent loads next don't get the copy hook; once watching, this
+  // page may no longer remove it.
+  if (!want) removeHookScript();
   if (await post(want ? "control" : "release")) setControl(want);
-  else setStatus("that didn't go through, try again", "err");
+  else {
+    if (!want) addHookScript();
+    setStatus("that didn't go through, try again", "err");
+  }
   controlBtn.disabled = false;
 });
 
