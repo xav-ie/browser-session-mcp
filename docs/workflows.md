@@ -71,7 +71,11 @@ How it works:
    Copy button, or ⌘C / Ctrl+C on a selection, puts the text on their
    device (a small hook in the page records what it copies, only while
    they have control; not inside cross-origin frames), and ⌘V / Ctrl+V
-   types their clipboard into the page.
+   types their clipboard into the page. The key button opens a small login
+   form their password manager can fill, whose values are typed into the
+   page. It opens by itself at the right box when a username, password or
+   one-time code field has focus as the page connects, as they take control
+   again, or after a page loads; once closed, that field doesn't reopen it.
 3. Chrome's DevTools endpoint stays on loopback, and nothing the human types
    reaches the agent; the daemon only passes CDP messages through.
 4. The person starts in control: while the page is open (the daemon holds

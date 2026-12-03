@@ -1,0 +1,23 @@
+<!doctype html>
+<!-- A sign-in page with fields of every vault kind and some that aren't: a
+     search box, a nickname, a locked username, and a code box inside a web
+     component's shadow root. -->
+<meta charset="utf-8">
+<title>Sign in</title>
+<input id="search" name="q" placeholder="Search">
+<form>
+  <label>Email <input id="email" type="email" name="email"></label>
+  <label>Nickname <input id="nick" name="nick"></label>
+  <label>Password <input id="pw" type="password" name="password"></label>
+  <label>Username <input id="locked" name="username" value="sam" readonly></label>
+  <x-code></x-code>
+  <button>Sign in</button>
+</form>
+<script>
+  customElements.define("x-code", class extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" }).innerHTML = '<input id="code" autocomplete="one-time-code">';
+    }
+  });
+</script>

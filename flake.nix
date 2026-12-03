@@ -295,6 +295,7 @@
                           fileset = pkgs.lib.fileset.unions [
                             ./tests
                             ./frontend/src/lib/copy-hook.js
+                            ./frontend/src/lib/login-page.js
                           ];
                         }
                       }/tests/scenarios/run.mjs",
