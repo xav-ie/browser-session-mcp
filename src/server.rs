@@ -95,16 +95,19 @@ impl ServerHandler for BrowserSessionServer {
     ) -> Result<CallToolResponse, McpError> {
         let args = request.arguments.unwrap_or_default();
         let name = request.name.as_ref();
-        // While a person has control through a takeover link, the agent keeps
-        // its hands off the session: nothing it does lands on the page under
-        // them, and nothing reads what they type.
+        // While a person has control with the takeover page open, the agent
+        // keeps its hands off the session: nothing it does lands on the page
+        // under them. A link nobody has opened yet, or whose page was closed,
+        // holds nothing. Looks (a screenshot, the snapshot, the tab list) still
+        // go through; closing the session waits too.
         if let Some(id) = args.get("sessionId").and_then(Value::as_str) {
-            if !reads_only(name, &args) {
-                if let Some(token) = takeover::controlling_token(id).await {
+            if !reads_only(name, &args) && !DURING_TAKEOVER.contains(&name) {
+                if let Some(token) = takeover::held_by(id).await {
                     return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                        "A person has control of this session through a takeover link, so calls on it \
-                         are paused until they hand control back. Wait with \
-                         await_human_takeover(token=\"{token}\")."
+                        "A person has the takeover page open and control of this session, so calls \
+                         that act on it are paused until they hand control back. take_screenshot, \
+                         take_snapshot and list_pages still work; close_browser_session waits too. \
+                         Wait with await_human_takeover(token=\"{token}\")."
                     ))])
                     .into());
                 }
@@ -164,6 +167,11 @@ const UNLOCKED_TOOLS: &[&str] = &[
     "list_network_requests",
     "list_browser_sessions",
 ];
+
+/// Tools that run on a session while a person has it through a takeover
+/// page: looks that change nothing on the page. Closing waits like any other
+/// act, so the session is never pulled out from under the person.
+const DURING_TAKEOVER: &[&str] = &["take_screenshot", "take_snapshot", "list_pages"];
 
 /// Whether a call only reads, so it skips the session's lock and runs while
 /// a person has control: an [`UNLOCKED_TOOLS`] call, or a
@@ -326,6 +334,13 @@ impl BrowserSessionServer {
 
     async fn close_session(&self, args: JsonObject) -> Result<Text> {
         let session_id = required_str(&args, "sessionId")?.to_string();
+        // A link still out on it ends first, so its page closes instead of
+        // waiting on a tab that's gone.
+        let mut note = String::new();
+        if let Some(token) = takeover::controlling_token(&session_id).await {
+            takeover::end(&token).await?;
+            note = " and ended its takeover link".to_string();
+        }
         // Best-effort — closing an unknown sessionId is not an error.
         if let Ok(sm) = self.ctx.sessions().await {
             // A named session keeps its login for the next open.
@@ -340,7 +355,7 @@ impl BrowserSessionServer {
         if let Ok(dir) = logs::session_dir(&crate::state_dir().join("locks"), &session_id) {
             let _ = tokio::fs::remove_file(dir.with_extension("lock")).await;
         }
-        Ok(ok_text(format!("Closed session {session_id}")))
+        Ok(ok_text(format!("Closed session {session_id}{note}")))
     }
 
     async fn list_sessions(&self, _args: JsonObject) -> Result<Structured<SessionsOut>> {
@@ -2100,20 +2115,23 @@ impl BrowserSessionServer {
         let completed = state != takeover::Handback::Waiting;
         let ended = state == takeover::Handback::Ended;
         let expired = !completed && ticket.expires_at_ms <= takeover::expiry_ms(0);
+        let opened = takeover::opened(&token).await;
         let mut where_ = None;
-        if completed {
-            if ended {
-                takeover::cleanup(&token).await;
-            }
-            if let Ok(sessions) = self.ctx.sessions().await {
-                let t = &ticket;
-                // A named session saves the login right away.
+        if completed && ended {
+            takeover::cleanup(&token).await;
+        }
+        if let Ok(sessions) = self.ctx.sessions().await {
+            let t = &ticket;
+            // A named session saves the login right away.
+            if completed {
                 if let Some(name) = sessions.name(&t.session_id).await {
                     let _ = self.save_login(&t.session_id, &name).await;
                 }
-                if let Ok(page) = sessions.active_page(&t.session_id).await {
-                    where_ = current_url_title(&page).await;
-                }
+            }
+            // Where the page is, on every poll: a person partway through a
+            // login moves it, and the agent can see how far they got.
+            if let Ok(page) = sessions.active_page(&t.session_id).await {
+                where_ = current_url_title(&page).await;
             }
         }
         let body = if completed {
@@ -2133,13 +2151,25 @@ impl BrowserSessionServer {
         } else if expired {
             "The link expired before the person finished; issue a new request_human_takeover."
                 .to_string()
+        } else if !opened {
+            "Nobody has opened the link yet: make sure the person has the URL. Meanwhile the session \
+             isn't held, so other calls on it work. Call await_human_takeover again with the same token."
+                .to_string()
         } else {
-            "Not finished yet; call await_human_takeover again with the same token.".to_string()
+            let place = match &where_ {
+                Some((url, title)) => format!(" The page is on {url} ({title})."),
+                None => String::new(),
+            };
+            format!(
+                "The person has the link open and hasn't handed back yet.{place} Call \
+                 await_human_takeover again with the same token."
+            )
         };
         Ok(ok_text_struct(
             body,
             TakeoverDoneOut {
                 completed,
+                opened,
                 watching: completed && !ended,
                 expired,
                 url: where_.as_ref().map(|(u, _)| u.clone()),
@@ -2998,12 +3028,15 @@ struct TakeoverDoneOut {
     /// True once the person handed control back or the link ended; false
     /// while they still have control.
     completed: bool,
+    /// True once anyone has opened the link. Still false after a while
+    /// means the person hasn't seen it: check they have the URL.
+    opened: bool,
     /// True when they handed back but the link is still open: they may be
     /// watching, and can take control again.
     watching: bool,
     /// True when the link expired unfinished: request a new one.
     expired: bool,
-    /// Where the session is once finished.
+    /// Where the session's page is now, on every poll.
     #[serde(skip_serializing_if = "Option::is_none")]
     url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7063,7 +7096,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "close_browser_session",
-            "Close a browser session for good: closes all its tabs, discards its cookies and storage, and deletes its console and network logs and saved .cpuprofile files. Call it when the task is done so the session doesn't sit open until the reaper closes it, but leave a session open while its login may be needed again soon. Use close_tab instead to close one tab and keep the session. A session opened with a `name` saves its login under the name first; otherwise save_browser_state first if the login should outlive the session. Idempotent: closing an unknown or already-closed session succeeds, so it is safe in cleanup code. Returns a confirmation.",
+            "Close a browser session for good: closes all its tabs, discards its cookies and storage, and deletes its console and network logs and saved .cpuprofile files. Call it when the task is done so the session doesn't sit open until the reaper closes it, but leave a session open while its login may be needed again soon. Use close_tab instead to close one tab and keep the session. A session opened with a `name` saves its login under the name first; otherwise save_browser_state first if the login should outlive the session. It works mid-takeover too: a takeover link still out on the session ends, and its page closes. Idempotent: closing an unknown or already-closed session succeeds, so it is safe in cleanup code. Returns a confirmation.",
             object_schema(
                 &[(
                     "sessionId",
@@ -7869,7 +7902,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "request_human_takeover",
-            "Get a human takeover link (URL) for the session's active page, so a person can log in themselves (passwords/passkeys the agent must not see).\nUse it only when a login needs a person; for a site you've logged into before, try load_browser_state first. Show the returned url to the user and keep the token for await_human_takeover. Does NOT block. The person starts in control, and every call on the session except reading logs fails until they hand control back; after that the link stays open for them to watch you work, and they can take control again, which pauses your calls the same way. After showing the URL, run await_human_takeover in a background task (subagent or job), since the human may take many minutes; with no background task, end your turn and call it once the user says they're done. The URL is a bearer credential that gives live control of the tab until `ttlMinutes` passes, so share it only with the intended person. Fails if TAKEOVER_BASE_URL isn't configured on the server.",
+            "Get a human takeover link (URL) for the session's active page, so a person can log in themselves (passwords/passkeys the agent must not see).\nUse it only when a login needs a person; for a site you've logged into before, try load_browser_state first. Show the returned url to the user first, and keep the token for await_human_takeover. Does NOT block. The person starts in control: while they have the page open, calls that act on the session (navigate, click, type, evaluate, wait_for and the like) fail until they hand control back, but take_screenshot, take_snapshot, list_pages and the log tools still work; close_browser_session waits too, and once it can run it ends the takeover. Until someone opens the link, and once its page is closed, nothing is held. After they hand back, the link stays open for them to watch you work, and they can take control again, which holds your calls the same way. After showing the URL, run await_human_takeover in a background task (subagent or job), since the human may take many minutes; with no background task, end your turn and call it once the user says they're done. The URL is a bearer credential that gives live control of the tab until `ttlMinutes` passes, so share it only with the intended person. Fails if TAKEOVER_BASE_URL isn't configured on the server.",
             object_schema(
                 &[
                     session_id,
@@ -7885,7 +7918,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "await_human_takeover",
-            "Wait up to `timeout` (default 25 s) for the person to hand control back on the takeover page, or for the link to end. Returns { completed, watching, expired, url, title }: `completed` true once they handed back, with the page's URL and title; otherwise false, and call it again in a loop, each call short enough for your host's per-call limit (the default suits Executor). `watching` true means the link is still open: the person may watch and can take control again, and then calls on the session fail until you await the same token again. `expired` true means the link ran out unfinished; issue a new request_human_takeover. The person may take several minutes, so poll from a background task if you can. A session opened with a `name` saves its login under that name as soon as they finish. Fails on a token that request_human_takeover didn't issue or whose link has ended and was already reported.",
+            "Wait up to `timeout` (default 25 s) for the person to hand control back on the takeover page, or for the link to end. Returns { completed, opened, watching, expired, url, title }, with the page's current URL and title on every call: `completed` true once they handed back; otherwise false, and call it again in a loop, each call short enough for your host's per-call limit (the default suits Executor). `opened` is false until someone loads the link: hand the URL to the user before waiting, and if it stays false for a while they haven't seen it, so check with them instead of polling on. `watching` true means the link is still open: the person may watch and can take control again, and then calls on the session fail until you await the same token again. `expired` true means the link ran out unfinished; issue a new request_human_takeover. The person may take several minutes, so poll from a background task if you can. A session opened with a `name` saves its login under that name as soon as they finish. Fails on a token that request_human_takeover didn't issue or whose link has ended and was already reported.",
             object_schema(
                 &[
                     (

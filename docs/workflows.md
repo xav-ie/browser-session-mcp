@@ -74,8 +74,12 @@ How it works:
    types their clipboard into the page.
 3. Chrome's DevTools endpoint stays on loopback, and nothing the human types
    reaches the agent; the daemon only passes CDP messages through.
-4. The person starts in control: every tool call on the session, except
-   reading logs, fails until they hand back. "Hand back" drops
+4. The person starts in control: while the page is open (the daemon holds
+   `${STATE_DIR}/takeover/connected/<token>` as long as a page's socket is
+   up), tool calls that act on the session fail until they hand back.
+   Screenshots, the snapshot, `list_pages`, the logs and
+   `close_browser_session` (which ends the link) still work, and a link
+   nobody has opened holds nothing. "Hand back" drops
    `${STATE_DIR}/takeover/released/<token>`, which unblocks
    `await_human_takeover`; "Take control" removes it again.
 5. The link ends on "End", when it expires, or a minute after its last open

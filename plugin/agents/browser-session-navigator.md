@@ -108,8 +108,13 @@ When a flow needs credentials you must not handle (passwords, passkeys, 2FA),
    }
    ```
    **`completed: true` is the only signal that the human is finished.** It
-   fires when they press **Hand back** in the takeover page. Until then every
-   call on the session fails with "a person has control". Don't infer it from
+   fires when they press **Hand back** in the takeover page. While they have
+   the page open, calls that act on the session fail ("takeover page open");
+   `take_screenshot`, `take_snapshot` and `list_pages` still work, and each
+   poll returns the page's `url` and `title`. If `opened` stays false for a
+   while, the user hasn't seen the link: tell them again instead of polling
+   on. `close_browser_session` waits while the page is open too; otherwise it
+   ends the link. Don't infer it from
    the page (a URL change, a logged-in header, a 2FA screen clearing): the
    human may still be typing, and a takeover left open keeps request bodies
    out of the network log. If you were told to return instead of waiting,
@@ -118,7 +123,7 @@ When a flow needs credentials you must not handle (passwords, passkeys, 2FA),
    to press Hand back rather than proceeding.
 3. Once done, the session is authenticated — continue in the same `sessionId`.
    The person may keep watching (`watching: true`) and can take control again
-   at any time. If a call fails with "a person has control", run the same
+   at any time. If a call fails with "takeover page open", run the same
    `await_human_takeover` loop with the token it names, then carry on.
    Consider `save_browser_state({ sessionId, name })` so future sessions can
    `load_browser_state` and skip the login entirely.

@@ -114,6 +114,15 @@ fn released_dir() -> PathBuf {
 fn released_path(token: &str) -> PathBuf {
     released_dir().join(token)
 }
+/// Present while the takeover page is open somewhere (the daemon has a
+/// relay socket for it). Only then are the agent's calls held: a link nobody
+/// has opened, or whose page was closed, leaves the session to the agent.
+fn connected_dir() -> PathBuf {
+    takeover_dir().join("connected")
+}
+fn connected_path(token: &str) -> PathBuf {
+    connected_dir().join(token)
+}
 
 /// Per-session "pause console capture" flag, keyed by browserContextId (==
 /// ticket sessionId). When present, the listener disables the CDP `Runtime`
@@ -233,6 +242,36 @@ pub async fn forget_input(session_id: &str) {
 /// they type is ever logged.
 pub async fn active(session_id: &str) -> bool {
     controlling_token(session_id).await.is_some()
+}
+
+/// The token of the takeover link through which a person has control of the
+/// session with its page open right now, if any: the agent's calls are held
+/// only then. A link out but unopened, or whose page is closed, holds
+/// nothing; [`active`] still counts it, so the session's logs stay redacted.
+pub async fn held_by(session_id: &str) -> Option<String> {
+    let token = controlling_token(session_id).await?;
+    tokio::fs::try_exists(connected_path(&token))
+        .await
+        .unwrap_or(false)
+        .then_some(token)
+}
+
+/// Whether anyone has opened the link for `token` (its page was claimed).
+pub async fn opened(token: &str) -> bool {
+    valid_token(token)
+        && tokio::fs::try_exists(claim_path(token))
+            .await
+            .unwrap_or(false)
+}
+
+/// End the link for `token` now, as the person finishing would: its page
+/// closes and the session's calls are no longer held. For closing a session
+/// mid-takeover.
+pub async fn end(token: &str) -> Result<()> {
+    if !valid_token(token) {
+        return Ok(());
+    }
+    apply(token, Change::Ended).await
 }
 
 /// The token of the takeover link through which a person has control of the
@@ -434,6 +473,7 @@ pub async fn cleanup(token: &str) {
     let _ = tokio::fs::remove_file(done_path(token)).await;
     let _ = tokio::fs::remove_file(claim_path(token)).await;
     let _ = tokio::fs::remove_file(released_path(token)).await;
+    let _ = tokio::fs::remove_file(connected_path(token)).await;
 }
 
 /// Delete tickets past their expiry (with any matching done-sentinel) and stale
@@ -493,6 +533,10 @@ pub async fn run() -> Result<()> {
     tokio::fs::create_dir_all(done_dir()).await.ok();
     tokio::fs::create_dir_all(claims_dir()).await.ok();
     tokio::fs::create_dir_all(released_dir()).await.ok();
+    // No page is open on a fresh start: marks a crash left behind would hold
+    // their sessions until the links expire.
+    let _ = tokio::fs::remove_dir_all(connected_dir()).await;
+    tokio::fs::create_dir_all(connected_dir()).await.ok();
 
     let listener = TcpListener::bind(&bind)
         .await
@@ -985,6 +1029,8 @@ static OPEN_PAGES: once_cell::sync::Lazy<
 pub(crate) fn page_opened(token: &str) {
     let mut open = OPEN_PAGES.lock().unwrap_or_else(|e| e.into_inner());
     *open.entry(token.to_string()).or_default() += 1;
+    let _ = std::fs::create_dir_all(connected_dir());
+    let _ = std::fs::write(connected_path(token), b"");
 }
 
 /// Count a relay socket for `token` as closed. When none stays open for
@@ -997,6 +1043,7 @@ pub(crate) fn page_closed(token: &str) {
         *n = n.saturating_sub(1);
         if *n == 0 {
             open.remove(token);
+            let _ = std::fs::remove_file(connected_path(token));
             true
         } else {
             false

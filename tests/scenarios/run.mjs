@@ -1138,24 +1138,72 @@ const SCENARIOS = [
     },
   },
   {
+    id: "takeover-holds-while-open",
+    about: "A takeover link holds the agent's calls only while its page is open; looks still work, and closing waits for the page to close, then ends the link",
+    async run() {
+      await withTakeover(async ({ client, base }) => {
+        const { sessionId } = await client.call("open_browser_session", {});
+        await client.call("navigate", { sessionId, url: `${SITE}/home.html` });
+        const { token } = await client.call("request_human_takeover", { sessionId, ttlMinutes: 1 });
+        // Out but unopened: nothing is held, and the wait says nobody has looked.
+        const unseen = await client.call("await_human_takeover", { token, timeout: 500 });
+        expect(unseen.opened === false && unseen.url?.endsWith("/home.html"), `unopened, with where the page is: ${JSON.stringify(unseen)}`);
+        expect((await client.call("evaluate", { sessionId, expression: "1 + 1" })).result === 2, "calls work while nobody has the link open");
+        // The person opens it: the claim, then the page's connection to the tab.
+        const claimed = await fetch(`${base}/takeover/${token}/claim`, { method: "POST" });
+        const cookie = (claimed.headers.get("set-cookie") || "").split(";")[0];
+        const { targetId } = await claimed.json();
+        // As the takeover page's own socket: the claim cookie, from its origin.
+        const openPage = async () => {
+          const s = new WebSocket(`${base.replace("http", "ws")}/takeover/${token}/devtools/page/${targetId}`, { headers: { cookie, origin: base } });
+          await new Promise((resolve, reject) => { s.onopen = resolve; s.onerror = () => reject(new Failed("the takeover page didn't connect")); });
+          return s;
+        };
+        // Polls a call until it is (or isn't) held.
+        const heldNow = async (want) => {
+          let r;
+          for (let i = 0; i < 30; i++) {
+            r = await client.raw("evaluate", { sessionId, expression: "1" });
+            if (!!r.isError === want) break;
+            await new Promise((res) => setTimeout(res, 100));
+          }
+          return r;
+        };
+        let ws = await openPage();
+        try {
+          const seen = await client.call("await_human_takeover", { token, timeout: 500 });
+          expect(seen.opened === true && seen.completed === false, `opened, not handed back: ${JSON.stringify(seen)}`);
+          const held = await heldNow(true);
+          expect(held.isError && text(held).includes("takeover page open"), `acting calls are held while the page is open: ${text(held).slice(0, 160)}`);
+          // The page closed (a tab shut): the agent has the session back.
+          ws.close();
+          const free = await heldNow(false);
+          expect(!free.isError, `calls work once the page is closed: ${text(free).slice(0, 160)}`);
+          ws = await openPage();
+          expect((await heldNow(true)).isError, "reopening the page holds calls again");
+          const shot = await client.call("take_screenshot", { sessionId, save: true });
+          expect(shot.path, `a screenshot still works: ${JSON.stringify(shot)}`);
+          const snap = await client.raw("take_snapshot", { sessionId });
+          expect(!snap.isError, `the snapshot still works: ${text(snap).slice(0, 160)}`);
+          const early = await client.raw("close_browser_session", { sessionId });
+          expect(early.isError && text(early).includes("takeover page open"), `closing waits while the page is open: ${text(early).slice(0, 160)}`);
+          ws.close();
+          await heldNow(false);
+          const closed = await client.raw("close_browser_session", { sessionId });
+          expect(!closed.isError && text(closed).includes("ended its takeover link"), `closing ends the takeover: ${text(closed)}`);
+          const again = await fetch(`${base}/takeover/${token}/claim`, { method: "POST", headers: { cookie } });
+          expect(again.status === 410, `the link has ended: ${again.status}`);
+        } finally {
+          ws.close();
+        }
+      });
+    },
+  },
+  {
     id: "takeover-session-closed",
     about: "A takeover link whose session closed ends instead of reconnecting the page to a tab that's gone",
     async run() {
-      const port = await new Promise((r) => { const p = http.createServer(); p.listen(0, "127.0.0.1", () => { const n = p.address().port; p.close(() => r(n)); }); });
-      const base = `http://127.0.0.1:${port}`;
-      const daemon = spawn(mcpBin, ["takeover"], {
-        env: { ...process.env, STATE_DIR: stateDir, TAKEOVER_BIND: `127.0.0.1:${port}` },
-        stdio: "ignore",
-      });
-      const saved = process.env.TAKEOVER_BASE_URL;
-      process.env.TAKEOVER_BASE_URL = base;
-      const client = await connect();
-      if (saved === undefined) delete process.env.TAKEOVER_BASE_URL;
-      else process.env.TAKEOVER_BASE_URL = saved;
-      try {
-        for (let i = 0; i < 50 && !(await fetch(`${base}/healthz`).then((r) => r.ok, () => false)); i++) {
-          await new Promise((r) => setTimeout(r, 100));
-        }
+      await withTakeover(async ({ client, base }) => {
         const { sessionId } = await client.call("open_browser_session", {});
         const { token } = await client.call("request_human_takeover", { sessionId, ttlMinutes: 1 });
         const claim = (cookie) => fetch(`${base}/takeover/${token}/claim`, { method: "POST", headers: cookie ? { cookie } : {} });
@@ -1170,26 +1218,53 @@ const SCENARIOS = [
         const again = await claim(cookie);
         const why = await again.text();
         expect(again.status === 410 && why.includes("closed"), `the closed session's link has ended: ${again.status} ${why}`);
-      } finally {
-        client.close();
-        daemon.kill();
-      }
+      });
     },
   },
   {
     id: "takeover-wait",
-    needs: "TAKEOVER_BASE_URL",
     about: "await_human_takeover returns at its timeout, not finished and not expired",
-    async run({ call, session }) {
-      const sessionId = await session();
-      const { token } = await call("request_human_takeover", { sessionId, ttlMinutes: 1 });
-      const t0 = Date.now();
-      const r = await call("await_human_takeover", { token, timeout: 1500 });
-      expect(Date.now() - t0 < 5000, "it returns at its timeout");
-      expect(r.completed === false && r.expired === false, `not finished, not expired: ${JSON.stringify(r)}`);
+    async run() {
+      await withTakeover(async ({ client }) => {
+        const { sessionId } = await client.call("open_browser_session", {});
+        try {
+          const { token } = await client.call("request_human_takeover", { sessionId, ttlMinutes: 1 });
+          const t0 = Date.now();
+          const r = await client.call("await_human_takeover", { token, timeout: 1500 });
+          expect(Date.now() - t0 < 5000, "it returns at its timeout");
+          expect(r.completed === false && r.expired === false, `not finished, not expired: ${JSON.stringify(r)}`);
+        } finally {
+          await client.call("close_browser_session", { sessionId }).catch(() => {});
+        }
+      });
     },
   },
 ];
+
+// A takeover daemon of its own on a free port, and an MCP client that knows
+// its address, for scenarios that need a takeover link.
+async function withTakeover(f) {
+  const port = await new Promise((r) => { const p = http.createServer(); p.listen(0, "127.0.0.1", () => { const n = p.address().port; p.close(() => r(n)); }); });
+  const base = `http://127.0.0.1:${port}`;
+  const daemon = spawn(mcpBin, ["takeover"], {
+    env: { ...process.env, STATE_DIR: stateDir, TAKEOVER_BIND: `127.0.0.1:${port}` },
+    stdio: "ignore",
+  });
+  const saved = process.env.TAKEOVER_BASE_URL;
+  process.env.TAKEOVER_BASE_URL = base;
+  const client = await connect();
+  if (saved === undefined) delete process.env.TAKEOVER_BASE_URL;
+  else process.env.TAKEOVER_BASE_URL = saved;
+  try {
+    for (let i = 0; i < 50 && !(await fetch(`${base}/healthz`).then((r) => r.ok, () => false)); i++) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    await f({ client, base });
+  } finally {
+    client.close();
+    daemon.kill();
+  }
+}
 
 // ---- runner ----------------------------------------------------------------
 const arg = (k, d) => {
