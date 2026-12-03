@@ -80,7 +80,8 @@ node scripts/diagrams.mjs
 
 The logo, a turtle whose shell is a browser tab, comes from
 [`scripts/logo.mjs`](../scripts/logo.mjs) in the same palette. It writes
-[`docs/logo/logo.svg`](logo/logo.svg), the takeover page's favicon and the repo's social preview,
+[`docs/logo/logo.svg`](logo/logo.svg) and `docs/logo/logo-dark.svg` (light and dark, like the
+diagrams), the takeover page's favicon and the repo's social preview,
 `docs/logo/social-preview.svg`. GitHub takes the social preview as a PNG, uploaded
 under Settings → General → Social preview; after changing the logo, render the
 PNG again and upload it:
@@ -105,6 +106,7 @@ the branch. To preview it locally:
 ```sh
 nix build
 node scripts/screenshot.mjs              # or pass another URL to show
+DARK=1 node scripts/screenshot.mjs       # the dark one, docs/images/takeover-dark.png
 ```
 
 It needs Chrome (`CHROME` picks the binary, `google-chrome` by default).
