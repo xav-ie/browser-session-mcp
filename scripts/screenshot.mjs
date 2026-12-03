@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Stages a real human takeover and screenshots what the person sees, for the README:
-// docs/images/takeover.png. It starts its own pieces on ports the OS picks, so it never touches
+// docs/images/takeover.png, and docs/images/takeover-dark.png with DARK=1. It starts its own pieces on ports the OS picks, so it never touches
 // a stack that's already running: a Chrome for the agent's session, the takeover daemon, the
 // MCP server, and a second Chrome for the person, who opens the takeover link.
 // The page behind the takeover bar is scripts/screenshot-page.html, served locally, so the image
 // only changes when the takeover page does. CI retakes it when the takeover UI changes (ci.yml).
 // Run after `nix build` (it uses ./result/bin/browser-session, which bundles the takeover UI):
 //   node scripts/screenshot.mjs [url]        url defaults to the local sign-in page
+//   DARK=1 node scripts/screenshot.mjs [url] the same with the page in dark mode
 // CHROME picks the Chrome binary (default: google-chrome).
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -20,7 +21,9 @@ import { fileURLToPath } from "node:url";
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BIN = path.join(root, "result/bin/browser-session");
 const CHROME = process.env.CHROME ?? "google-chrome";
-const OUT = path.join(root, "docs/images/takeover.png");
+// The sign-in page in the reader's color scheme; the takeover bar is always dark.
+const DARK = !!process.env.DARK;
+const OUT = path.join(root, DARK ? "docs/images/takeover-dark.png" : "docs/images/takeover.png");
 const PAGE = path.join(root, "scripts/screenshot-page.html");
 // The person's window; the session's viewport leaves room for the takeover bar above it.
 const SCREEN = { width: 1280, height: 800 };
@@ -69,8 +72,7 @@ const url = process.argv[2] ?? "http://example.com/login";
 try {
   const session = await chrome("session", [
     "--disable-blink-features=AutomationControlled",
-    // The sign-in page in dark, to sit under the takeover page's dark bar.
-    "--force-dark-mode",
+    ...(DARK ? ["--force-dark-mode"] : []),
     `--host-resolver-rules=MAP example.com 127.0.0.1:${site.address().port}`,
   ]);
   const person = await chrome("person", ["--hide-scrollbars"]);
