@@ -5,10 +5,10 @@
 <title>App</title>
 <div id="root"></div>
 <script>
-  addEventListener("load", () => {
-    setTimeout(async () => {
-      const data = await (await fetch("/slow.json")).json();
-      document.getElementById("root").textContent = `${data.count} products`;
-    }, 200);
+  // The fetch starts at the load event itself: a gap before it could let
+  // Chrome call the network idle first on a busy machine.
+  addEventListener("load", async () => {
+    const data = await (await fetch("/slow.json")).json();
+    document.getElementById("root").textContent = `${data.count} products`;
   });
 </script>
