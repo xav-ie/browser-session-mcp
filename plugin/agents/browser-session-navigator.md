@@ -113,7 +113,8 @@ When a flow needs credentials you must not handle (passwords, passkeys, 2FA),
    `take_screenshot`, `take_snapshot` and `list_pages` still work, and each
    poll returns the page's `url` and `title`. If `opened` stays false for a
    while, the user hasn't seen the link: tell them again instead of polling
-   on. `close_browser_session` always works and ends the link. Don't infer it from
+   on. `close_browser_session` waits while the page is open too; otherwise it
+   ends the link. Don't infer it from
    the page (a URL change, a logged-in header, a 2FA screen clearing): the
    human may still be typing, and a takeover left open keeps request bodies
    out of the network log. If you were told to return instead of waiting,

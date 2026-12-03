@@ -262,7 +262,7 @@ Find the JavaScript behind a slow or hung page:
   - `removeInitScripts: [id]`: ids from `initScripts`
 
 **Human takeover** ⚙ (needs the `takeover` role and `TAKEOVER_BASE_URL`)
-- `request_human_takeover({ sessionId, ttlMinutes? })` → `{ url, token, expiresAtMs }`: returns right away with a link. Only while the person has its page open are calls that act on the session held; screenshots, the snapshot, `list_pages` and `close_browser_session` (which ends the link) always work
+- `request_human_takeover({ sessionId, ttlMinutes? })` → `{ url, token, expiresAtMs }`: returns right away with a link. Only while the person has its page open are calls that act on the session held; screenshots, the snapshot and `list_pages` always work, and `close_browser_session` (which ends the link) waits like the rest
 - `await_human_takeover({ token, timeout? })` → `{ completed, opened, watching, expired, url?, title? }`: waits up to `timeout` (default 25 s) for the person to hand control back, with where the page is on every call; call it in a loop until `completed`, or until `expired` says to request a new link. `opened` stays false until someone loads the link, so a long false means they haven't seen it. `watching` means the link is still open: if they take control again, acting calls fail until you await the same token again
 
 **Guest grant** ⚙ (needs the `takeover` role and `TAKEOVER_BASE_URL`; the guest loads [the extension](docs/workflows.md#guest-grant))

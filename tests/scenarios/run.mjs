@@ -1139,7 +1139,7 @@ const SCENARIOS = [
   },
   {
     id: "takeover-holds-while-open",
-    about: "A takeover link holds the agent's calls only while its page is open; looks still work, and closing the session ends the link",
+    about: "A takeover link holds the agent's calls only while its page is open; looks still work, and closing waits for the page to close, then ends the link",
     async run() {
       await withTakeover(async ({ client, base }) => {
         const { sessionId } = await client.call("open_browser_session", {});
@@ -1185,6 +1185,10 @@ const SCENARIOS = [
           expect(shot.path, `a screenshot still works: ${JSON.stringify(shot)}`);
           const snap = await client.raw("take_snapshot", { sessionId });
           expect(!snap.isError, `the snapshot still works: ${text(snap).slice(0, 160)}`);
+          const early = await client.raw("close_browser_session", { sessionId });
+          expect(early.isError && text(early).includes("takeover page open"), `closing waits while the page is open: ${text(early).slice(0, 160)}`);
+          ws.close();
+          await heldNow(false);
           const closed = await client.raw("close_browser_session", { sessionId });
           expect(!closed.isError && text(closed).includes("ended its takeover link"), `closing ends the takeover: ${text(closed)}`);
           const again = await fetch(`${base}/takeover/${token}/claim`, { method: "POST", headers: { cookie } });
