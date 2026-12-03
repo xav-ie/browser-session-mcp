@@ -14,15 +14,16 @@ inputs:
     default: ""
   deps:
     description: >
-      Flake attribute of the Rust dependency artifact (crane's cargoArtifacts)
-      to restore from GitHub's Actions cache, which sits beside the runners and
-      so beats the binary cache's home uplink. Save it after the build with
-      ./.github/actions/nix-deps-save. Empty skips both.
+      Flake attributes, separated by spaces, of the dependency artifacts (crane's
+      cargoArtifacts, the frontend's pnpmDeps) to restore from GitHub's Actions
+      cache, which sits beside the runners and so beats the binary cache's home
+      uplink. Save them after the build with ./.github/actions/nix-deps-save.
+      Empty skips both.
     default: ""
 
 outputs:
   deps-path:
-    description: Store path of the deps artifact.
+    description: Store paths of the deps artifacts, separated by spaces.
     value: ${{ steps.deps.outputs.path }}
   deps-key:
     description: Actions cache key holding its closure.
@@ -41,18 +42,19 @@ runs:
           extra-substituters = https://cache.lalala.casa/browser-session-mcp
           extra-trusted-public-keys = browser-session-mcp:4f8gtvt2/RI9gGFU3zAvDhMJO7jwNv3t06fy7ayaV3M=
 
-    # The key is the artifact's store path, which hashes everything it's built
-    # from (Cargo.lock, the Cargo profile, the toolchain), so an entry is only
-    # ever restored for exactly the derivation it holds.
+    # The key hashes the artifacts' store paths, which hash everything they're
+    # built from (Cargo.lock, the Cargo profile, the toolchain, pnpm-lock.yaml),
+    # so an entry is only ever restored for exactly the derivations it holds.
     - id: deps
       if: inputs.deps != ''
       shell: bash
       env:
         DEPS: ${{ inputs.deps }}
       run: |
-        path=$(nix eval --raw "$DEPS.outPath")
-        echo "path=$path" >>"$GITHUB_OUTPUT"
-        echo "key=nix-deps-${path#/nix/store/}" >>"$GITHUB_OUTPUT"
+        paths=()
+        for attr in $DEPS; do paths+=("$(nix eval --raw "$attr.outPath")"); done
+        echo "path=${paths[*]}" >>"$GITHUB_OUTPUT"
+        echo "key=nix-deps-$(printf '%s\n' "${paths[@]}" | sort | sha256sum | cut -c1-32)" >>"$GITHUB_OUTPUT"
     - id: restore
       if: inputs.deps != ''
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -67,7 +69,9 @@ runs:
       shell: bash
       env:
         DEPS_PATH: ${{ steps.deps.outputs.path }}
-      run: sudo "$(command -v nix)" copy --no-check-sigs --from "file://$RUNNER_TEMP/nix-deps" "$DEPS_PATH"
+      # DEPS_PATH holds several paths: split on purpose.
+      # shellcheck disable=SC2086
+      run: sudo "$(command -v nix)" copy --no-check-sigs --from "file://$RUNNER_TEMP/nix-deps" $DEPS_PATH
 
     # Push only on trusted pushes to main or a release tag — never on PRs or
     # manual dispatch — so the token is absent from every untrusted path.
