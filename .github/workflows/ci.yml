@@ -48,6 +48,7 @@ jobs:
               - 'flake.lock'
               - 'scripts/smoke.sh'
               - 'scripts/screenshot*'
+              - 'plugin/agents/**'
               - 'tests/**'
               - 'packaging/**'
               - '.github/actions/**'

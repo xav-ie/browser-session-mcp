@@ -1,11 +1,17 @@
-//! The tool reference agent docs carry, rendered from the tools' own
-//! definitions so it can't drift from them: each tool's call shape, its
-//! first sentence, and its parameters.
+//! The agent doc's shared parts. The tool reference is rendered from the
+//! tools' own definitions so it can't drift from them: each tool's call
+//! shape, its first sentence, and its parameters. The guide (the prose on
+//! how to work, then that reference) is written once, in the plugin's agent
+//! doc, and published for every other copy.
 //!
-//! `plugin/agents/tool-reference.md` is this rendering, checked in, and the
-//! agent doc carries it between [`START`] and [`END`]. A test in server.rs
-//! fails when either is stale; `UPDATE_AGENT_DOC=1 cargo test agent_doc`
-//! writes them. Other copies of the agent doc (dots) splice the same file.
+//! `plugin/agents/tool-reference.md` is the rendering, checked in, and the
+//! agent doc carries it between [`START`] and [`END`]. Around that, between
+//! [`GUIDE_START`] and [`GUIDE_END`], is the guide, published as
+//! `plugin/agents/navigator-guide.md`. A test in server.rs fails when any of
+//! them is stale; `UPDATE_AGENT_DOC=1 cargo test agent_doc` writes them.
+//! Other copies of the agent doc (dots, which reaches the tools through
+//! Executor) keep their own frontmatter and a note on how they call the
+//! tools, and splice the guide between the same markers.
 use rmcp::model::Tool;
 use serde_json::Value;
 
@@ -13,6 +19,11 @@ use serde_json::Value;
 pub const START: &str =
     "<!-- tools:start (generated from the tool definitions; see src/agent_doc.rs) -->";
 pub const END: &str = "<!-- tools:end -->";
+
+/// The markers around the guide, the part every copy of the agent doc shares.
+pub const GUIDE_START: &str =
+    "<!-- guide:start (shared by every copy of this agent doc; see src/agent_doc.rs) -->";
+pub const GUIDE_END: &str = "<!-- guide:end -->";
 
 /// The reference for `tools`, in their order.
 pub fn render(tools: &[Tool]) -> String {
@@ -68,17 +79,26 @@ pub fn render(tools: &[Tool]) -> String {
     out.trim_end().to_string() + "\n"
 }
 
-/// `doc` with its generated part replaced by `reference`, or `None` when
-/// it has no markers.
-pub fn splice(doc: &str, reference: &str) -> Option<String> {
-    let start = doc.find(START)?;
-    let end = doc[start..].find(END)? + start;
+/// `doc` with the part between `start` and `end` replaced by `part`, or
+/// `None` when it lacks the markers. A blank line sets the part off from
+/// each marker, as Markdown formatters (prettier) leave it.
+pub fn splice(doc: &str, start: &str, end: &str, part: &str) -> Option<String> {
+    let from = doc.find(start)?;
+    let to = doc[from..].find(end)? + from;
     Some(format!(
-        "{}{START}\n\n{}\n{}",
-        &doc[..start],
-        reference.trim_end(),
-        &doc[end..]
+        "{}{start}\n\n{}\n\n{}",
+        &doc[..from],
+        part.trim_end(),
+        &doc[to..]
     ))
+}
+
+/// The part of `doc` between `start` and `end`, as [`splice`] writes it, or
+/// `None` when it lacks the markers.
+pub fn between(doc: &str, start: &str, end: &str) -> Option<String> {
+    let from = doc.find(start)? + start.len();
+    let to = doc[from..].find(end)? + from;
+    Some(doc[from..to].trim().to_string() + "\n")
 }
 
 /// A parameter's type as a short phrase: its enum values, or its JSON type.
@@ -144,8 +164,17 @@ mod tests {
     #[test]
     fn splices_between_markers() {
         let doc = format!("intro\n{START}\nold\n{END}\noutro\n");
-        let out = splice(&doc, "new\n").unwrap();
-        assert_eq!(out, format!("intro\n{START}\n\nnew\n{END}\noutro\n"));
-        assert!(splice("no markers", "x").is_none());
+        let out = splice(&doc, START, END, "new\n").unwrap();
+        assert_eq!(out, format!("intro\n{START}\n\nnew\n\n{END}\noutro\n"));
+        assert!(splice("no markers", START, END, "x").is_none());
+    }
+
+    #[test]
+    fn reads_between_markers() {
+        let doc = format!("{GUIDE_START}\n\nprose\n{START}\n\nref\n\n{END}\n\n{GUIDE_END}\n");
+        let guide = between(&doc, GUIDE_START, GUIDE_END).unwrap();
+        assert_eq!(guide, format!("prose\n{START}\n\nref\n\n{END}\n"));
+        assert_eq!(splice(&doc, GUIDE_START, GUIDE_END, &guide).unwrap(), doc);
+        assert!(between("no markers", GUIDE_START, GUIDE_END).is_none());
     }
 }

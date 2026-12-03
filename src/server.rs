@@ -8138,26 +8138,34 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    /// The agent docs' tool reference is rendered from these definitions;
-    /// `UPDATE_AGENT_DOC=1 cargo test agent_doc` writes it after a change.
+    /// The agent docs' tool reference is rendered from these definitions,
+    /// and their shared guide is published from the plugin's agent doc;
+    /// `UPDATE_AGENT_DOC=1 cargo test agent_doc` writes both after a change.
     #[test]
     fn agent_doc_is_current() {
+        use crate::agent_doc::{END, GUIDE_END, GUIDE_START, START, between, render, splice};
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let reference = crate::agent_doc::render(&tool_defs());
+        let reference = render(&tool_defs());
         let ref_path = root.join("plugin/agents/tool-reference.md");
+        let guide_path = root.join("plugin/agents/navigator-guide.md");
         let doc_path = root.join("plugin/agents/browser-session-navigator.md");
         let doc = std::fs::read_to_string(&doc_path).expect("agent doc");
-        let spliced = crate::agent_doc::splice(&doc, &reference).expect("agent doc markers");
+        let spliced = splice(&doc, START, END, &reference).expect("agent doc tool markers");
+        let guide = between(&spliced, GUIDE_START, GUIDE_END).expect("agent doc guide markers");
+        // Written back as other copies splice it, so they match the doc.
+        let spliced = splice(&spliced, GUIDE_START, GUIDE_END, &guide).expect("guide markers");
         if std::env::var_os("UPDATE_AGENT_DOC").is_some() {
             std::fs::write(&ref_path, &reference).expect("write tool reference");
+            std::fs::write(&guide_path, &guide).expect("write guide");
             std::fs::write(&doc_path, &spliced).expect("write agent doc");
             return;
         }
-        let stale = std::fs::read_to_string(&ref_path).ok().as_deref() != Some(reference.as_str())
-            || doc != spliced;
+        let current = |path: &std::path::Path, want: &str| {
+            std::fs::read_to_string(path).ok().as_deref() == Some(want)
+        };
         assert!(
-            !stale,
-            "the agent docs' tool reference is out of date; run UPDATE_AGENT_DOC=1 cargo test agent_doc"
+            current(&ref_path, &reference) && current(&guide_path, &guide) && doc == spliced,
+            "the agent docs' tool reference or guide is out of date; run UPDATE_AGENT_DOC=1 cargo test agent_doc"
         );
     }
 
