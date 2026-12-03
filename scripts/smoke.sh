@@ -800,9 +800,17 @@ TAKEOVER=$(call request_human_takeover "$ARGS")
 check "request_human_takeover returns a link" "$TAKEOVER" '/takeover/'
 TOKEN=$(pluck "$TAKEOVER" .result.structuredContent.token)
 check "await_human_takeover times out with nobody there" "$(call await_human_takeover "$(printf '{"token":"%s","timeout":1}' "$TOKEN")")" '"completed":false'
-check "a person in control pauses the agent's calls" "$(call take_snapshot "$ARGS")" 'A person has control'
+EVAL_ONE=$(printf '{"sessionId":"%s","expression":"1"}' "$SID")
+check "a link nobody opened holds nothing" "$(call evaluate "$EVAL_ONE")" '"result":1'
+# Open the page as the daemon marks it (no daemon runs here).
+mkdir -p "$STATE_DIR/takeover/connected"
+: >"$STATE_DIR/takeover/connected/$TOKEN"
+check "a person with the page open pauses the agent's calls" "$(call evaluate "$EVAL_ONE")" 'takeover page open'
+check "closing waits while the page is open" "$(call close_browser_session "$ARGS")" 'takeover page open'
+check "a snapshot still works meanwhile" "$(call take_snapshot "$ARGS")" 'hello smoke'
 check "reading logs still works meanwhile" "$(call list_visits "$ARGS")" '"visits"'
-# Hand back as the takeover page's button does (no daemon runs here).
+rm -f "$STATE_DIR/takeover/connected/$TOKEN"
+# Hand back as the takeover page's button does.
 mkdir -p "$STATE_DIR/takeover/released"
 : >"$STATE_DIR/takeover/released/$TOKEN"
 check "await_human_takeover returns on the handback, watching" "$(call await_human_takeover "$(printf '{"token":"%s","timeout":1000}' "$TOKEN")")" '"watching":true'
