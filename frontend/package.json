@@ -19,19 +19,22 @@
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.12",
+    "@emnapi/runtime": "^1.11.3",
     "@eslint/js": "^10.0.1",
-    "astro": "^7.4.8",
-    "eslint": "^10.14.0",
+    "astro": "^7.4.12",
+    "eslint": "^10.15.0",
     "eslint-plugin-astro": "^3.2.1",
     "globals": "^17.14.0",
-    "prettier": "^3.9.10",
+    "prettier": "^3.10.1",
     "prettier-plugin-astro": "^1.1.2",
     "typescript": "~6.0.3",
-    "typescript-eslint": "^8.72.2"
+    "typescript-eslint": "^8.73.0"
   },
   "pnpm": {
     "overrides": {
       "fast-uri": "^3.1.9",
+      "@emnapi/core": "^1.11.3",
+      "@emnapi/runtime": "^1.11.3",
       "brace-expansion": "^5.0.12",
       "minimatch": "^11.0.1",
       "postcss-selector-parser": "^7.1.6"
