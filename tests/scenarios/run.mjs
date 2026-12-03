@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url";
 import { networkInterfaces } from "node:os";
 import { connect, mcpBin, stateDir } from "../mcp.mjs";
 import { startJevStandIn } from "./jev-answers.mjs";
+import { copyHook } from "../../frontend/src/lib/copy-hook.js";
 
 const pages = path.join(path.dirname(fileURLToPath(import.meta.url)), "pages");
 const server = http.createServer((req, res) => {
@@ -1096,6 +1097,44 @@ const SCENARIOS = [
       await call("select_option", { sessionId, selector: "How should we contact you?", option: "Text message" });
       const v = await values();
       expect(v["q-auth"] === "no" && v["q-rust"] === "yes" && v["q-contact"] === "text", `answers: ${JSON.stringify(v)}`);
+    },
+  },
+  {
+    id: "takeover-copy",
+    about: "The takeover page's copy hook records what a site's Copy buttons copy, and the site sees its copy succeed",
+    async run({ call, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: `${SITE}/copy.html` });
+      // As the takeover page runs it: arm on the press, take after the click.
+      const hook = (op, ...args) =>
+        js(call, sessionId, `(${copyHook})(${[op, ...args].map((a) => JSON.stringify(a)).join(", ")})`);
+      const copies = async (selector) => {
+        await hook("arm");
+        await call("click", { sessionId, selector });
+        return hook("take", 1000);
+      };
+      for (const [selector, want] of [
+        ["#link", "https://example.com/invite/7f3k"],
+        ["#later", "4821-9937"],
+        ["#legacy", "WIFI-PASS-2207"],
+        ["#cite", "Tea is liquid wisdom. (from Example)"],
+        ["#item", "3 seats, 2 invited"],
+      ]) {
+        const got = await copies(selector);
+        expect(got === want, `${selector} copies ${JSON.stringify(want)}: ${JSON.stringify(got)}`);
+      }
+      const status = await js(call, sessionId, "document.getElementById('status').textContent");
+      expect(status === "Copied!", `the site's copy resolved: ${status}`);
+      expect((await hook("take", 0)) === "", "a take forgets what it took");
+      await js(call, sessionId, "(getSelection().selectAllChildren(document.getElementById('note')), 1)");
+      expect((await hook("take", 0, true)) === "Selected text to copy", "with nothing copied, take falls back to the selection");
+      // Installed in a fresh document, as the init script does: a copy from
+      // before the person's click (the agent's, say) isn't taken.
+      await call("navigate", { sessionId, url: `${SITE}/copy.html` });
+      await hook("install");
+      await call("click", { sessionId, selector: "#link" });
+      await new Promise((r) => setTimeout(r, 2500));
+      expect((await hook("take", 0)) === "", "an old copy isn't taken");
     },
   },
   {
