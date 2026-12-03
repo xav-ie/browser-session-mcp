@@ -53,11 +53,13 @@ macro_rules! icon_hint_js {
     };
 }
 
+pub mod agent_doc;
 pub mod attach_guard;
 pub mod child_capture;
 pub mod chrome;
 pub mod chrome_ctx;
 pub mod devices;
+pub mod downloads;
 pub mod emulation;
 pub mod frames;
 pub mod guest;
@@ -68,6 +70,7 @@ pub mod listener;
 pub mod logs;
 pub mod mcp;
 pub mod measure;
+pub mod navigation;
 pub mod profiler;
 pub mod reaper;
 pub mod redact;

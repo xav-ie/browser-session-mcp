@@ -25,7 +25,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::chrome;
 use crate::logs::{LogWriter, logs_dir};
-use crate::state::{migrate_legacy, read_sessions, remove_session, sessions_dir};
+use crate::saved_states::{SavedStateStore, states_dir};
+use crate::state::{migrate_legacy, read_sessions, record_reaped, remove_session, sessions_dir};
 
 pub async fn run() -> Result<()> {
     crate::init_tracing("browser_session_mcp=info,rmcp=warn");
@@ -80,6 +81,7 @@ pub async fn run() -> Result<()> {
     let mut reaped = 0usize;
     let mut already_gone = 0usize;
 
+    let saved_states = SavedStateStore::new(states_dir());
     for session_id in &stale {
         if !existing_ids.contains(session_id) {
             already_gone += 1;
@@ -87,6 +89,14 @@ pub async fn run() -> Result<()> {
             let _ = remove_session(&sessions_dir, session_id).await;
             let _ = writer.close_session(session_id).await;
             continue;
+        }
+        // A named session's login outlives it, as when it's closed by a
+        // tool: the next open under the name gets it back.
+        if let Some(name) = sessions.get(session_id).and_then(|r| r.name.clone()) {
+            match save_login(&browser, &saved_states, session_id, &name).await {
+                Ok(n) => println!("Saved {n} cookies as \"{name}\""),
+                Err(err) => eprintln!("Failed to save the login \"{name}\": {err:#}"),
+            }
         }
         match browser
             .dispose_browser_context(BrowserContextId::new(session_id))
@@ -96,6 +106,10 @@ pub async fn run() -> Result<()> {
                 sessions.remove(session_id);
                 let _ = remove_session(&sessions_dir, session_id).await;
                 let _ = writer.close_session(session_id).await;
+                let _ = crate::takeover::set_stealth(session_id, false).await;
+                if let Err(err) = record_reaped(session_id).await {
+                    eprintln!("Failed to note a reaped session: {err:#}");
+                }
                 reaped += 1;
                 println!("Reaped {session_id}");
             }
@@ -149,4 +163,32 @@ pub async fn run() -> Result<()> {
         sessions.len()
     );
     Ok(())
+}
+
+/// Save a session's cookies under `name`, as `save_browser_state` does.
+/// Returns how many were saved.
+async fn save_login(
+    browser: &chromiumoxide::Browser,
+    store: &SavedStateStore,
+    session_id: &str,
+    name: &str,
+) -> Result<usize> {
+    use chromiumoxide::cdp::browser_protocol::storage::GetCookiesParams;
+    let result = browser
+        .execute(
+            GetCookiesParams::builder()
+                .browser_context_id(BrowserContextId::new(session_id))
+                .build(),
+        )
+        .await
+        .context("Storage.getCookies")?;
+    let cookies: Vec<serde_json::Value> = result
+        .result
+        .cookies
+        .iter()
+        .map(|c| serde_json::to_value(c).unwrap_or(serde_json::Value::Null))
+        .collect();
+    let n = cookies.len();
+    store.save(name, cookies).await?;
+    Ok(n)
 }

@@ -11,7 +11,9 @@ use std::collections::HashMap;
 /// Longest a snapshot waits for one frame's tree.
 const FRAME_TREE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-pub async fn snapshot(page: &Page) -> Result<String> {
+/// The page's tree, or with `within` (an element's backend node id) only
+/// that element's part of it.
+pub async fn snapshot(page: &Page, within: Option<i64>) -> Result<String> {
     let result = page
         .execute(GetFullAxTreeParams::default())
         .await
@@ -61,7 +63,24 @@ pub async fn snapshot(page: &Page) -> Result<String> {
         icons: &icons,
     };
     let mut lines = Vec::new();
-    render(nodes, &top, &ctx, 0, &mut lines);
+    match within {
+        Some(id) => {
+            let by_id: HashMap<AxNodeId, &AxNode> =
+                nodes.iter().map(|n| (n.node_id.clone(), n)).collect();
+            let owners = owners_in(&ctx, &top);
+            let root = nodes
+                .iter()
+                .find(|n| n.backend_dom_node_id.as_ref().map(|b| *b.inner()) == Some(id))
+                .context(
+                    "that element isn't in the accessibility tree (hidden, or inside a frame)",
+                )?;
+            // The element itself shows even when it says nothing.
+            let mut root = root.clone();
+            root.ignored = false;
+            walk(&root, &by_id, &owners, &ctx, &top, 0, &mut lines);
+        }
+        None => render(nodes, &top, &ctx, 0, &mut lines),
+    }
     if lines.is_empty() {
         return Ok("(empty accessibility tree)".to_string());
     }
@@ -72,19 +91,6 @@ pub async fn snapshot(page: &Page) -> Result<String> {
 /// with no frames inside it and no icon hints. For guest sessions, whose
 /// extension runs no script and reaches no other target.
 pub fn render_nodes(nodes: &[AxNode]) -> String {
-    // Chrome adds a node per line of text for a debugger attached from an
-    // extension; its StaticText parent already says it all.
-    let nodes: Vec<AxNode> = nodes
-        .iter()
-        .cloned()
-        .map(|mut n| {
-            if role_of(&n) == Some("InlineTextBox") {
-                n.ignored = true;
-            }
-            n
-        })
-        .collect();
-    let nodes = &nodes[..];
     let (trees, icons) = (HashMap::new(), HashMap::new());
     let ctx = Frames {
         frames: &[],
@@ -151,15 +157,35 @@ fn render(nodes: &[AxNode], key: &str, ctx: &Frames, depth: usize, out: &mut Vec
         .iter()
         .flat_map(|n| n.child_ids.iter().flatten().cloned())
         .collect();
-    let owners: HashMap<i64, &crate::frames::Frame> = ctx
-        .frames
-        .iter()
-        .filter(|f| f.outer_key == key)
-        .filter_map(|f| Some((f.owner?, f)))
-        .collect();
+    let owners = owners_in(ctx, key);
     for root in nodes.iter().filter(|n| !has_parent.contains(&n.node_id)) {
         walk(root, &by_id, &owners, ctx, key, depth, out);
     }
+}
+
+/// The frames inside the document `key`, by the node that holds each.
+fn owners_in<'a>(ctx: &Frames<'a>, key: &str) -> HashMap<i64, &'a crate::frames::Frame> {
+    ctx.frames
+        .iter()
+        .filter(|f| f.outer_key == key)
+        .filter_map(|f| Some((f.owner?, f)))
+        .collect()
+}
+
+/// Nodes left out of the text though their children stay: Chrome's own
+/// ignored nodes, the per-line InlineTextBox nodes under a StaticText that
+/// already says it all, and wrappers with no role of their own, no name and
+/// no value (`generic`, `none`), which only add depth.
+fn is_quiet(node: &AxNode) -> bool {
+    node.ignored
+        || match role_of(node) {
+            Some("InlineTextBox") => true,
+            Some("generic" | "none") => {
+                name_of(node).is_empty()
+                    && node.value.as_ref().and_then(|v| v.value.as_ref()).is_none()
+            }
+            _ => false,
+        }
 }
 
 fn walk<'a>(
@@ -171,7 +197,8 @@ fn walk<'a>(
     depth: usize,
     out: &mut Vec<String>,
 ) {
-    if !node.ignored {
+    let quiet = is_quiet(node);
+    if !quiet {
         let icon = node
             .backend_dom_node_id
             .filter(|_| key == ctx.top)
@@ -180,7 +207,7 @@ fn walk<'a>(
             out.push(line);
         }
     }
-    let next_depth = if node.ignored { depth } else { depth + 1 };
+    let next_depth = if quiet { depth } else { depth + 1 };
     if let Some(frame) = node
         .backend_dom_node_id
         .as_ref()

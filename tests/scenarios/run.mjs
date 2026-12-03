@@ -38,6 +38,35 @@ const server = http.createServer((req, res) => {
     req.on("end", () => res.writeHead(204).end());
     return;
   }
+  // Bot checks, as DataDome and Cloudflare answer: a 403 "Just a moment"
+  // page that passes the browser on to the content by itself, and one that
+  // never does.
+  if (name === "check-clears" || name === "check-stays") {
+    const next = name === "check-clears" ? "<script>setTimeout(() => location.replace('/home.html'), 1500)</script>" : "";
+    res.writeHead(403, { "content-type": "text/html" }).end(`<title>Just a moment...</title><p>Checking if the site connection is secure</p>${next}`);
+    return;
+  }
+  // Bare refusals that run a script and then let a browser through, as
+  // Kasada's 429 and Akamai's first-visit 403 "Error Page" do: one whose
+  // content arrives in place, and one that never lets it through.
+  if (name === "refusal-clears") {
+    res.writeHead(429, { "content-type": "text/html" }).end(
+      "<title></title><script>setTimeout(() => { document.title = 'Hotels'; document.body.innerHTML = '<h1>Hotels in Boston</h1><p>' + 'Rooms with a view of the harbor, close to the waterfront and the old town. '.repeat(6) + '</p>'; }, 1500)</script>",
+    );
+    return;
+  }
+  if (name === "refusal-stays") {
+    res.writeHead(403, { "content-type": "text/html" }).end("<title>Error Page</title><p>Sorry.</p>");
+    return;
+  }
+  // An image that never finishes, holding back a page's load event.
+  if (name === "never.png") return;
+  // A file sent as an attachment, which downloads instead of showing.
+  if (name === "receipt.csv") {
+    res.writeHead(200, { "content-type": "text/csv", "content-disposition": 'attachment; filename="receipt.csv"' });
+    res.end("date,total\n2026-11-30,42.00\n");
+    return;
+  }
   // An API that takes a while, for pages that fill themselves in.
   if (name === "slow.json") {
     setTimeout(() => res.writeHead(200, { "content-type": "application/json" }).end('{"count":12}'), 800);
@@ -190,6 +219,195 @@ const SCENARIOS = [
     },
   },
   {
+    id: "navigate-hash-reload",
+    about: "A hash-only navigate returns at once, the same URL loads again, and reload: true reloads",
+    async run({ call, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: `${SITE}/hash.html` });
+      const t0 = Date.now();
+      const hash = await call("navigate", { sessionId, url: `${SITE}/hash.html#c=593` });
+      expect(Date.now() - t0 < 3000, `a hash change doesn't wait for a load that never comes: ${Date.now() - t0}ms`);
+      expect(hash.url.endsWith("#c=593"), `it reports the new hash: ${hash.url}`);
+      expect((await js(call, sessionId, "document.getElementById('view').textContent")) === "view c=593", "the page routed on it");
+      const first = await js(call, sessionId, "window.loadedAt");
+      await call("navigate", { sessionId, url: `${SITE}/hash.html#c=593` });
+      const second = await js(call, sessionId, "window.loadedAt");
+      expect(second > first, "the same URL again loads the page again");
+      await call("navigate", { sessionId, reload: true });
+      expect((await js(call, sessionId, "window.loadedAt")) > second, "reload: true loads it again");
+    },
+  },
+  {
+    id: "navigate-stalled-load",
+    about: "A page whose load event never comes returns stillLoading, and the next navigate isn't held up",
+    async run({ call, session }) {
+      const sessionId = await session();
+      const r = await call("navigate", { sessionId, url: `${SITE}/stalls.html`, timeout: 2000 });
+      expect(r.stillLoading === true && r.title === "Stalls", `the showing page comes back, still loading: ${JSON.stringify(r)}`);
+      const quick = await call("navigate", { sessionId, url: `${SITE}/stalls.html`, waitUntil: "domcontentloaded" });
+      expect(!quick.stillLoading, `domcontentloaded doesn't wait for the image: ${JSON.stringify(quick)}`);
+      const t0 = Date.now();
+      await call("navigate", { sessionId, url: `${SITE}/home.html` });
+      expect(Date.now() - t0 < 3000, `the next navigate isn't held by the last: ${Date.now() - t0}ms`);
+    },
+  },
+  {
+    id: "navigate-reports-page",
+    about: "navigate reports the title, an error status, a bot check and a sign-in form",
+    async run({ call, raw, session }) {
+      const sessionId = await session();
+      const home = await call("navigate", { sessionId, url: `${SITE}/home.html` });
+      expect(home.status === 200 && home.title && !home.blocked, `a plain page: ${JSON.stringify(home)}`);
+      const missing = await call("navigate", { sessionId, url: `${SITE}/nope.html` });
+      expect(missing.status === 404, `a missing page reports 404: ${JSON.stringify(missing)}`);
+      // A check that never clears; a short timeout bounds the wait for it to.
+      const wall = await call("navigate", { sessionId, url: `${SITE}/challenge.html`, timeout: 2500 });
+      expect(wall.blocked === "challenge", `a bot check: ${JSON.stringify(wall)}`);
+      const login = await call("navigate", { sessionId, url: `${SITE}/login.html` });
+      expect(login.blocked === "login", `a sign-in form: ${JSON.stringify(login)}`);
+      const bad = await raw("navigate", { sessionId, url: "http://nonexistent.invalid/" });
+      expect(bad.isError && text(bad).includes(sessionId), `a failed load names the session, still open: ${text(bad).slice(0, 200)}`);
+    },
+  },
+  {
+    id: "whole-pixel-mouse",
+    about: "A humanized mouse reports whole-pixel positions, as a real one does at a pixel ratio of 1",
+    async run({ call, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: `${SITE}/pointer.html` });
+      await call("click", { sessionId, selector: "#far" });
+      await call("click", { sessionId, selector: "#near" });
+      const moves = await js(call, sessionId, "window.__moves");
+      expect(moves.length > 10, `the mouse travelled a path: ${moves.length} moves`);
+      const off = moves.filter(([x, y]) => !Number.isInteger(x) || !Number.isInteger(y));
+      expect(off.length === 0, `every move is on a whole pixel: ${JSON.stringify(off.slice(0, 5))}`);
+    },
+  },
+  {
+    id: "navigate-bot-check",
+    about: "navigate waits for a bot check that passes the browser on by itself, and reports one that doesn't as blocked",
+    async run({ call, session }) {
+      const sessionId = await session();
+      const cleared = await call("navigate", { sessionId, url: `${SITE}/check-clears` });
+      expect(!cleared.blocked && cleared.url.endsWith("/home.html") && cleared.status === 200, `the cleared check reports the page behind it: ${JSON.stringify(cleared)}`);
+      const stays = await call("navigate", { sessionId, url: `${SITE}/check-stays`, timeout: 4000 });
+      expect(stays.blocked === "challenge" && stays.status === 403, `a check that stays is blocked: ${JSON.stringify(stays)}`);
+      const refused = await call("navigate", { sessionId, url: `${SITE}/refusal-clears` });
+      expect(!refused.blocked && refused.title === "Hotels", `a bare 429 whose content arrives is waited out: ${JSON.stringify(refused)}`);
+      const errorPage = await call("navigate", { sessionId, url: `${SITE}/refusal-stays`, timeout: 4000 });
+      expect(errorPage.blocked === "challenge" && errorPage.status === 403, `a bare 403 "Error Page" is blocked: ${JSON.stringify(errorPage)}`);
+    },
+  },
+  {
+    id: "read-blank-page",
+    about: "read on a page with no text says so instead of returning nothing",
+    async run({ call, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: "about:blank" });
+      const r = await call("read", { sessionId, question: "the price" });
+      expect(r.pageChars === 0 && r.note.includes("no visible text"), `the note explains: ${JSON.stringify(r)}`);
+    },
+  },
+  {
+    id: "hidden-or-part-covered",
+    about: "A click says when its target is hidden or folded away instead of blaming what's there, and aims past a badge over part of it",
+    async run({ call, raw, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: `${SITE}/partial.html` });
+      const r = await call("click", { sessionId, selector: "#apply" });
+      expect(r.hit?.startsWith("button#apply"), `the click lands on the clear part of the button: ${r.hit}`);
+      expect((await js(call, sessionId, "document.title")) === "applied", "the button was clicked");
+      const folded = await raw("click", { sessionId, selector: "#black" });
+      expect(folded.isError && text(folded).includes("cut off by div.group"), `a folded-away swatch says what clips it: ${text(folded).slice(0, 200)}`);
+      const hidden = await raw("click", { sessionId, selector: "#dismissed" });
+      expect(hidden.isError && text(hidden).includes("is hidden"), `a hidden button says so: ${text(hidden).slice(0, 200)}`);
+    },
+  },
+  {
+    id: "lean-snapshots",
+    about: "Snapshots leave out per-line text boxes and empty wrappers, take one part of the page, and wait_for finds text in shadow roots",
+    async run({ call, raw, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: `${SITE}/cards.html` });
+      await call("wait_for", { sessionId, text: "Bedroom", timeout: 3000 });
+      const tree = text(await raw("take_snapshot", { sessionId }));
+      expect(tree.includes('heading "Bedroom"') && tree.includes('button "Kettle"'), `the tree has the cards: ${tree}`);
+      expect(!/InlineTextBox|^\s*generic$/m.test(tree), `no text boxes or empty wrappers: ${tree}`);
+      const part = text(await raw("take_snapshot", { sessionId, selector: 'section[aria-label="Kitchen"]' }));
+      expect(part.includes('button "Kettle"') && !part.includes("Bedroom"), `only the Kitchen part: ${part}`);
+    },
+  },
+  {
+    id: "stealth-at-open",
+    about: "Sessions open in stealth unless asked not to, and evaluate reads page globals either way",
+    async run({ call, session }) {
+      const plain = await session();
+      expect((await call("configure_session", { sessionId: plain })).stealth === true, "a new session is in stealth");
+      const off = await session({ stealth: false });
+      expect((await call("configure_session", { sessionId: off })).stealth === false, "stealth: false opens one without");
+      for (const sessionId of [plain, off]) {
+        await call("navigate", { sessionId, url: `${SITE}/cdp-probe.html` });
+        const v = await js(call, sessionId, "window.__appData.plan");
+        expect(v === "pro", `evaluate reads a page global in the page's main world: ${v}`);
+      }
+      const log = await call("list_console_messages", { sessionId: plain });
+      expect(log.note?.includes("Console capture is off"), `the console log says why it's empty: ${JSON.stringify(log).slice(0, 200)}`);
+    },
+  },
+  {
+    id: "stealth-hides-runtime",
+    about: "A stealth session never has CDP's Runtime on, so it captures no console; one without stealth captures it",
+    async run({ call, session }) {
+      if (!LAN_SITE) throw new Skipped("no non-loopback address to serve the page on");
+      // The listener is what turns Runtime on, for console capture.
+      const listener = spawn(mcpBin, ["listener"], { env: { ...process.env, STATE_DIR: stateDir }, stdio: "ignore" });
+      try {
+        await new Promise((r) => setTimeout(r, 1500));
+        const hidden = await session();
+        const shown = await session({ stealth: false });
+        for (const sessionId of [hidden, shown]) await call("navigate", { sessionId, url: `${LAN_SITE}/cdp-probe.html` });
+        await call("wait_for", { sessionId: hidden, ms: 2500 });
+        const quiet = await call("list_console_messages", { sessionId: hidden });
+        expect(quiet.messages.length === 0 && quiet.note?.includes("stealth"), `stealth captures nothing, and says why: ${JSON.stringify(quiet).slice(0, 200)}`);
+        const log = await call("list_console_messages", { sessionId: shown });
+        expect(!log.note && log.messages.some((m) => m.text.includes("probe tick")), `without stealth the console is captured: ${JSON.stringify(log).slice(0, 200)}`);
+      } finally {
+        listener.kill();
+      }
+    },
+  },
+  {
+    id: "downloads",
+    about: "A click that downloads a file reports where it was saved, and a navigate to a file downloads it instead of failing",
+    async run({ call, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: `${SITE}/downloads.html` });
+      const r = await call("click", { sessionId, selector: "#receipt", waitFor: { download: true } });
+      const d = r.downloads?.[0];
+      expect(d?.state === "completed" && d.name === "receipt.csv", `the click reports the file: ${JSON.stringify(r.downloads)}`);
+      expect(readFileSync(d.path, "utf8").includes("42.00"), `the file is on the host at ${d.path}`);
+      const nav = await call("navigate", { sessionId, url: `${SITE}/receipt.csv` });
+      const again = nav.downloads?.[0];
+      expect(again?.state === "completed" && again.name !== "receipt.csv" && again.name.startsWith("receipt"),
+        `a navigate to the file downloads it under a free name: ${JSON.stringify(nav)}`);
+      expect(nav.url.endsWith("/downloads.html"), `the tab stays on the page: ${nav.url}`);
+      const quiet = await call("click", { sessionId, selector: "h1" });
+      expect(!quiet.downloads, `a download is reported once: ${JSON.stringify(quiet.downloads)}`);
+    },
+  },
+  {
+    id: "page-pdf",
+    about: "take_screenshot with format pdf prints the page to a PDF file",
+    async run({ call, raw, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: `${SITE}/downloads.html` });
+      const r = await call("take_screenshot", { sessionId, format: "pdf" });
+      expect(r.path?.endsWith(".pdf") && readFileSync(r.path).toString("latin1", 0, 5) === "%PDF-", `a PDF file: ${JSON.stringify(r)}`);
+      const bad = await raw("take_screenshot", { sessionId, format: "pdf", fullPage: true });
+      expect(bad.isError && text(bad).includes("`fullPage` is for PNG"), `PNG options are refused: ${text(bad)}`);
+    },
+  },
+  {
     id: "hidden-and-far",
     about: "A hidden button fails instead of a click at (0, 0); one far down a smooth-scrolling page is hit",
     async run({ call, raw, session }) {
@@ -286,6 +504,57 @@ const SCENARIOS = [
         expect(b.sessionId !== a.sessionId, "a closed name opens a new session");
         await call("navigate", { sessionId: b.sessionId, url: `${SITE}/home.html` });
         expect((await js(call, b.sessionId, "document.cookie")).includes("login=yes"), "the new session has the login cookie");
+      } finally {
+        await call("delete_browser_state", { name }).catch(() => {});
+      }
+    },
+  },
+  {
+    id: "wait-after-action",
+    about: "click waits for what the action brings (text, a spinner gone) instead of a fixed pause, and says when it ran out",
+    async run({ call, session }) {
+      const sessionId = await session();
+      await call("navigate", { sessionId, url: `${SITE}/later.html` });
+      const r = await call("click", { sessionId, selector: "#save", waitFor: { text: "Saved" } });
+      expect(r.settled?.startsWith("Then the page settled"), `the click waited for the text: ${JSON.stringify(r)}`);
+      expect((await js(call, sessionId, "document.getElementById('status').textContent")) === "Saved", "it was there when the click returned");
+      await call("navigate", { sessionId, url: `${SITE}/later.html` });
+      await call("click", { sessionId, selector: "#save" });
+      await call("wait_for", { sessionId, selector: "#spinner", state: "hidden", timeout: 3000 });
+      expect((await js(call, sessionId, "document.getElementById('status').textContent")) === "Saved", "wait_for state hidden waited out the spinner");
+      const late = await call("click", { sessionId, selector: "#save", waitFor: { text: "Never", timeout: 500 } });
+      expect(late.settled?.includes("timed out waiting for \"Never\" to show"), `a wait that runs out is reported, not thrown: ${late.settled}`);
+    },
+  },
+  {
+    id: "reaped-session",
+    about: "The reaper saves a named session's login before closing it, and a call on a reaped session says so",
+    async run({ call, raw, opened }) {
+      const name = `reaped-${process.pid}`;
+      try {
+        const a = await call("open_browser_session", { name });
+        opened.push(a.sessionId);
+        await call("navigate", { sessionId: a.sessionId, url: `${SITE}/home.html` });
+        await call("evaluate", { sessionId: a.sessionId, expression: "(document.cookie = 'login=kept; max-age=3600; path=/', 1)" });
+        const listed = (await call("list_browser_sessions", {})).sessions?.find((s) => s.sessionId === a.sessionId);
+        expect(listed?.name === name && listed.createdAt && listed.lastUsedAt, `the list names it, with its times: ${JSON.stringify(listed)}`);
+        // Let the state flush and the session go idle, then reap anything idle over a second.
+        await new Promise((r) => setTimeout(r, 2500));
+        const reaper = spawn(mcpBin, ["reaper"], {
+          env: { ...process.env, STATE_DIR: stateDir, MAX_IDLE_HOURS: String(1 / 3600) },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let out = "";
+        reaper.stdout.on("data", (d) => (out += d));
+        reaper.stderr.on("data", (d) => (out += d));
+        await new Promise((r) => reaper.on("exit", r));
+        expect(out.includes(`Reaped ${a.sessionId}`), `the reaper closed it: ${out.slice(-400)}`);
+        const gone = await raw("navigate", { sessionId: a.sessionId, url: `${SITE}/home.html` });
+        expect(gone.isError && text(gone).includes("by the idle reaper"), `a call on it says it was reaped: ${text(gone).slice(0, 200)}`);
+        const b = await call("open_browser_session", { name });
+        opened.push(b.sessionId);
+        await call("navigate", { sessionId: b.sessionId, url: `${SITE}/home.html` });
+        expect((await js(call, b.sessionId, "document.cookie")).includes("login=kept"), "reopening the name brings the login back");
       } finally {
         await call("delete_browser_state", { name }).catch(() => {});
       }

@@ -1,0 +1,20 @@
+<!doctype html>
+<title>Partial</title>
+<style>
+  body { font: 16px sans-serif; margin: 40px; }
+  .wrap { position: relative; display: inline-block; }
+  #apply { width: 240px; height: 60px; }
+  /* A sale badge over the middle of the button, its edges still clear. */
+  .badge { position: absolute; left: 70px; top: 10px; width: 100px; height: 40px; background: gold; }
+  /* A filter group folded shut, its swatches still laid out inside it. */
+  .group { max-height: 0; overflow: hidden; }
+  .group button { display: block; height: 40px; }
+  #dismissed { visibility: hidden; }
+</style>
+<div class="wrap"><button id="apply" onclick="document.title = 'applied'">Apply</button><div class="badge">-20%</div></div>
+<h3 id="color">Color (1)</h3>
+<div class="group"><button id="black" onclick="document.title = 'black'">Black</button></div>
+<div style="position: relative">
+  <img alt="" style="display: block; width: 300px; height: 80px; background: #ccc">
+  <button id="dismissed" style="position: absolute; left: 20px; top: 20px" onclick="document.title = 'closed'">Close</button>
+</div>

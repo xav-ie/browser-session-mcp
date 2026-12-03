@@ -52,7 +52,10 @@ async fn run(name: &str, args: &JsonObject, token: &str) -> Result<CallToolResul
     let mut relay = Relay::connect(&Store::shared(), token).await?;
     let mut out = match name {
         "navigate" => navigate(&mut relay, args).await?,
-        "take_snapshot" => snapshot(&mut relay).await?,
+        "take_snapshot" => {
+            unsupported(args, &["selector"])?;
+            snapshot(&mut relay).await?
+        }
         "take_screenshot" => screenshot(&mut relay, args, token).await?,
         "click" => click(&mut relay, args).await?,
         "type" => type_text(&mut relay, args).await?,
@@ -124,7 +127,7 @@ async fn where_now(relay: &mut Relay) -> Result<(String, String)> {
 }
 
 async fn navigate(relay: &mut Relay, args: &JsonObject) -> Result<CallToolResult> {
-    unsupported(args, &["waitUntil", "text", "settleTimeout"])?;
+    unsupported(args, &["waitUntil", "text", "settleTimeout", "reload"])?;
     let url = required(args, "url")?;
     let timeout = args
         .get("timeout")
@@ -272,6 +275,7 @@ async fn element_box(relay: &mut Relay, node: &Value) -> Result<(f64, f64, f64, 
 }
 
 async fn screenshot(relay: &mut Relay, args: &JsonObject, token: &str) -> Result<CallToolResult> {
+    unsupported(args, &["format"])?;
     let full = args
         .get("fullPage")
         .and_then(Value::as_bool)
@@ -354,6 +358,7 @@ fn page_offset(metrics: &Value) -> (f64, f64) {
 }
 
 async fn click(relay: &mut Relay, args: &JsonObject) -> Result<CallToolResult> {
+    unsupported(args, &["waitFor"])?;
     let (before, _) = where_now(relay).await?;
     let (x, y, label) = if let Some(sel) = arg_str(args, "selector") {
         let timeout = args.get("timeout").and_then(Value::as_u64).unwrap_or(5_000);

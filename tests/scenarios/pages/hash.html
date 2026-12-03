@@ -1,0 +1,10 @@
+<!doctype html>
+<title>Hash routes</title>
+<!-- A page that routes on its hash, like a parts list filtered by #c=593. -->
+<h1 id="view"></h1>
+<script>
+  const show = () => (document.getElementById("view").textContent = `view ${location.hash.slice(1) || "home"}`);
+  addEventListener("hashchange", show);
+  show();
+  window.loadedAt = Date.now();
+</script>

@@ -31,6 +31,7 @@ Every push and pull request runs these; run them locally before you push:
 | Guest extension policy | `node --test 'tests/extension/*.test.mjs'` | CI |
 | Workflows | `actionlint`, `zizmor .github` | Lint |
 | Shell scripts | `shellcheck scripts/*.sh` | Lint |
+| Agent docs' tool reference up to date | `UPDATE_AGENT_DOC=1 cargo test agent_doc` writes `plugin/agents/tool-reference.md` and the agent doc's generated part; `cargo test` fails when they're stale | CI |
 | Diagrams and logo up to date | `node scripts/diagrams.mjs` and `node scripts/logo.mjs`, then `git status` | Lint |
 | Commit messages | summary up to 72 characters, body up to 6 lines | Lint |
 | CodeQL (Rust, TypeScript, workflows) | | Security |

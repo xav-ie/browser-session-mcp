@@ -12,7 +12,7 @@ use chromiumoxide::cdp::browser_protocol::{
     network::CookieParam,
     page::{
         CaptureScreenshotFormat, CreateIsolatedWorldParams, EventJavascriptDialogOpening,
-        HandleJavaScriptDialogParams, NavigateParams,
+        HandleJavaScriptDialogParams,
     },
     storage::{GetCookiesParams, SetCookiesParams},
 };
@@ -39,6 +39,7 @@ use crate::emulation::{InitScript, NetworkConditions};
 use crate::humanize::Rect;
 use crate::jev;
 use crate::logs::{self, LogKind, ReadOpts, SessionLogEntry};
+use crate::navigation;
 use crate::profiler;
 use crate::saved_states::{SavedStateStore, StateSummary};
 use crate::session_settings::SettingsPatch;
@@ -256,6 +257,9 @@ impl BrowserSessionServer {
             optional_bool(&args, "useMobileUA").unwrap_or(device.is_some_and(|d| d.mobile));
         let name = optional_str(&args, "name").map(str::to_string);
         let humanize = optional_bool(&args, "humanize");
+        // Stealth is a configure_session setting, taken here too because
+        // agents reach for it when opening a session for a guarded site.
+        let stealth = optional_bool(&args, "stealth");
         // A named session is reused while it lives, and otherwise starts
         // with the login last saved under its name, so a login outlives
         // the task, the session and a Chrome restart.
@@ -270,6 +274,9 @@ impl BrowserSessionServer {
                 if let Some(on) = humanize {
                     takeover::set_humanize(&id, on).await?;
                 }
+                if let Some(on) = stealth {
+                    self.set_stealth(&id, on).await?;
+                }
                 return Ok(ok_text_struct(
                     format!(
                         "Reusing session {id}, already open as \"{name}\" (on {}); its viewport and phone setting stay as they were.",
@@ -280,7 +287,11 @@ impl BrowserSessionServer {
             }
         }
         let custom_ua = optional_str(&args, "userAgent").or(device.and_then(|d| d.user_agent));
-        let info = sessions.open(viewport, use_mobile, custom_ua).await?;
+        // Stealth unless asked otherwise: the listener then never turns on
+        // Runtime, the CDP tell bot detection (Kasada) looks for.
+        let info = sessions
+            .open(viewport, use_mobile, custom_ua, stealth.unwrap_or(true))
+            .await?;
         // Humanized input is the default; only turning it off is recorded.
         if humanize == Some(false) {
             takeover::set_humanize(&info.session_id, false).await?;
@@ -303,6 +314,14 @@ impl BrowserSessionServer {
             format!("Opened session {} as \"{name}\"{restored}", info.session_id),
             info,
         ))
+    }
+
+    /// Turn a session's stealth on or off, as configure_session does.
+    async fn set_stealth(&self, session_id: &str, on: bool) -> Result<()> {
+        let mut args = JsonObject::new();
+        args.insert("sessionId".into(), json!(session_id));
+        args.insert("stealth".into(), json!(on));
+        self.configure_session(args).await.map(|_| ())
     }
 
     async fn close_session(&self, args: JsonObject) -> Result<Text> {
@@ -424,21 +443,31 @@ impl BrowserSessionServer {
     async fn navigate(&self, args: JsonObject) -> Result<Structured<NavigateOut>> {
         let sessions = self.ctx.sessions().await?;
         let session_id = required_str(&args, "sessionId")?.to_string();
-        let url = required_str(&args, "url")?.to_string();
-        let timeout_ms = optional_u64(&args, "timeout");
+        let reload = optional_bool(&args, "reload").unwrap_or(false);
+        let url = match optional_str(&args, "url") {
+            Some(u) => u.to_string(),
+            None if reload => String::new(),
+            None => bail!("`url` is required (or `reload: true` to load the current page again)"),
+        };
+        let timeout_ms = optional_u64(&args, "timeout").unwrap_or(NAVIGATE_TIMEOUT_MS);
+        let started = tokio::time::Instant::now();
         let page = sessions.active_page(&session_id).await?;
-        let nav = NavigateParams::builder()
-            .url(url.clone())
-            .build()
-            .map_err(|e| anyhow!("NavigateParams: {e}"))?;
-        // chromiumoxide's goto already resolves after the load event; no
-        // separate wait_for_navigation needed.
         let until = optional_str(&args, "waitUntil")
             .unwrap_or("load")
             .to_string();
-        if !matches!(until.as_str(), "load" | "networkidle") {
-            bail!("unknown waitUntil `{until}` (use load or networkidle)");
-        }
+        let event = match until.as_str() {
+            "domcontentloaded" => navigation::Until::DomContentLoaded,
+            "load" | "networkidle" => navigation::Until::Load,
+            _ => bail!("unknown waitUntil `{until}` (use domcontentloaded, load or networkidle)"),
+        };
+        // The same URL again means "load it again", as it does without a
+        // fragment; with one, Chrome would only scroll to it.
+        let before = page.url().await.ok().flatten();
+        let target = if reload || before.as_deref() == Some(url.as_str()) {
+            navigation::Target::Reload
+        } else {
+            navigation::Target::Url(&url)
+        };
         // Watched from before the navigation, so requests the page starts
         // while loading are counted.
         let inflight = if until == "networkidle" {
@@ -446,21 +475,63 @@ impl BrowserSessionServer {
         } else {
             None
         };
-        let goto_fut = page.goto(nav);
-        if let Some(ms) = timeout_ms {
-            tokio::time::timeout(Duration::from_millis(ms), goto_fut)
-                .await
-                .map_err(|_| anyhow!("navigation timed out after {ms}ms"))?
-                .context("Page.navigate")?;
-        } else {
-            goto_fut.await.context("Page.navigate")?;
+        // The session outlives a failed load, and saying so keeps a script
+        // that opened it in the same call from losing it.
+        let loaded = match navigation::load(&page, target, event, Duration::from_millis(timeout_ms))
+            .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                let now = page.url().await.ok().flatten();
+                // A file the site sends as an attachment downloads
+                // instead of loading, and Chrome calls that aborted.
+                if format!("{e:#}").contains("ERR_ABORTED") {
+                    let tabs = sessions.tab_ids(&session_id).await;
+                    let dl = sessions.downloads();
+                    let begun = dl.begun(&session_id, &tabs, DOWNLOAD_BEGIN_WAIT).await;
+                    if begun {
+                        dl.wait(&session_id, &tabs, false, DOWNLOAD_FINISH_WAIT)
+                            .await;
+                        let downloads = dl.take(&session_id, &tabs);
+                        let now = now.unwrap_or_else(|| "about:blank".to_string());
+                        return Ok(ok_text_struct(
+                            format!(
+                                "{url} is a file, so it downloaded instead of loading; the tab stays on {now}.{}",
+                                crate::downloads::describe(&downloads)
+                            ),
+                            NavigateOut {
+                                url: now,
+                                title: String::new(),
+                                status: None,
+                                blocked: None,
+                                still_loading: false,
+                                downloads,
+                            },
+                        ));
+                    }
+                }
+                bail!(
+                    "{e:#} (session {session_id} is still open, on {})",
+                    now.as_deref().unwrap_or("about:blank")
+                );
+            }
+        };
+        let mut note = String::new();
+        if loaded.same_document {
+            note.push_str(
+                " Only the #fragment changed, so the page wasn't loaded again; pass reload: true for a fresh load.",
+            );
+        }
+        if loaded.still_loading {
+            note.push_str(&format!(
+                " It was showing but still loading after {timeout_ms}ms (a slow image or script); its content may be partial."
+            ));
         }
         // After the load event, a page that renders itself can still be
         // blank: optionally wait for its requests to go quiet, or for text.
         let settle_ms = optional_u64(&args, "settleTimeout")
             .unwrap_or(10_000)
             .min(MAX_PAUSE_MS);
-        let mut note = String::new();
         if let Some(inflight) = &inflight {
             if !inflight.idle(settle_ms).await {
                 note = format!(
@@ -469,10 +540,7 @@ impl BrowserSessionServer {
             }
         }
         if let Some(text) = optional_str(&args, "text") {
-            let body = format!(
-                "function() {{ return !!(document.body && document.body.innerText.includes({})); }}",
-                serde_json::to_string(text).unwrap_or_default()
-            );
+            let body = text_shown_fn(text);
             wait_until(
                 || async {
                     Ok(iso_eval_function(&page, &body)
@@ -487,13 +555,79 @@ impl BrowserSessionServer {
                 format!("the page loaded, but \"{text}\" didn't appear within {settle_ms}ms")
             })?;
         }
-        let resolved_url = page.url().await?.unwrap_or(url);
+        // A page mid-redirect has no document to read; it reports nothing.
+        let read_report = || async {
+            iso_eval_top(&page, navigation::REPORT_FN)
+                .await
+                .map(|v| navigation::Report::from_value(&v))
+                .ok()
+        };
+        let mut report = read_report().await.unwrap_or_default();
+        // A bot check (DataDome's interstitial, Cloudflare's "Just a moment")
+        // often passes a real browser through by itself a few seconds later:
+        // give it that long before calling the page blocked.
+        if report.blocked.as_deref() == Some("challenge") {
+            let left = Duration::from_millis(timeout_ms).saturating_sub(started.elapsed());
+            let wait = left.min(Duration::from_millis(CHALLENGE_WAIT_MS));
+            let waited = tokio::time::Instant::now();
+            let challenge = (report.url.clone(), report.status);
+            let mut cleared = None;
+            while waited.elapsed() < wait {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                // Mid-redirect there is no document to read yet.
+                let Some(now) = read_report().await else {
+                    continue;
+                };
+                if now.blocked.as_deref() != Some("challenge") {
+                    cleared = Some(now);
+                    break;
+                }
+            }
+            let secs = waited.elapsed().as_secs_f64();
+            match cleared {
+                Some(mut now) => {
+                    // A check that swaps its content in place leaves the
+                    // document's own status, the challenge's, behind.
+                    if (now.url.clone(), now.status) == challenge
+                        && now.status.is_some_and(|s| s >= 400)
+                    {
+                        now.status = None;
+                    }
+                    note.push_str(&format!(" A bot check cleared itself after {secs:.1}s."));
+                    report = now;
+                }
+                None => {
+                    note.push_str(&format!(
+                        " It was still a bot check after waiting {secs:.1}s for it to clear."
+                    ));
+                    // Some checks (Kasada) see the CDP Runtime tell a session
+                    // without stealth has.
+                    if !takeover::is_stealth(&session_id).await {
+                        note.push_str(" This session isn't in stealth; one opened with stealth (the default) may pass it.");
+                    }
+                }
+            }
+        }
+        let resolved_url = match report.url.clone() {
+            Some(u) => u,
+            None => page.url().await?.unwrap_or(url),
+        };
         for d in sessions.take_dialogs(&session_id) {
             note.push_str(&format!(" The page asked ({d}) and it was accepted."));
         }
+        // A page that starts a download as it loads.
+        let downloads = session_downloads(&sessions, &session_id).await;
+        note.push_str(&crate::downloads::describe(&downloads));
         Ok(ok_text_struct(
-            format!("Navigated to {resolved_url}{note}"),
-            NavigateOut { url: resolved_url },
+            format!("Navigated to {resolved_url}{}{note}", report.describe()),
+            NavigateOut {
+                url: resolved_url,
+                title: report.title,
+                status: report.status,
+                blocked: report.blocked,
+                still_loading: loaded.still_loading,
+                downloads,
+            },
         ))
     }
 
@@ -509,6 +643,37 @@ impl BrowserSessionServer {
             bail!("`scale` must be between 0.05 and 4");
         }
         let page = sessions.active_page(&session_id).await?;
+        match optional_str(&args, "format").unwrap_or("png") {
+            "png" => {}
+            "pdf" => {
+                for key in ["fullPage", "selector", "scale"] {
+                    if args.contains_key(key) {
+                        bail!(
+                            "`{key}` is for PNG screenshots; a PDF is always the whole page, laid out for print"
+                        );
+                    }
+                }
+                let bytes = page
+                    .pdf(
+                        chromiumoxide::cdp::browser_protocol::page::PrintToPdfParams::builder()
+                            .print_background(true)
+                            .build(),
+                    )
+                    .await
+                    .context("Page.printToPDF")?;
+                let path = capture_path(&session_id, "pdf").await?;
+                tokio::fs::write(&path, &bytes)
+                    .await
+                    .context("saving the PDF")?;
+                let len = bytes.len();
+                return Ok(Screenshot {
+                    text: format!("Saved {len} bytes PDF to {}", path.display()),
+                    png_base64: None,
+                    saved: Some((path, len)),
+                });
+            }
+            other => bail!("unknown format `{other}` (use png or pdf)"),
+        }
         // One element (scrolled into view), or the screen; `scale` resizes
         // either. Clip coordinates are the document's, not the screen's.
         let clip = if let Some(sel) = optional_str(&args, "selector") {
@@ -544,17 +709,7 @@ impl BrowserSessionServer {
             .context("Page.captureScreenshot")?;
         let len = bytes.len();
         if save {
-            // Saved under the state folder, which the host shares, so a
-            // caller that can't take an image (a sandbox) gets a path; not
-            // with the session's logs, which closing it deletes.
-            let dir = logs::session_dir(&crate::state_dir().join("screenshots"), &session_id)?;
-            tokio::fs::create_dir_all(&dir)
-                .await
-                .context("creating the screenshots folder")?;
-            let ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis());
-            let path = dir.join(format!("{ms}.png"));
+            let path = capture_path(&session_id, "png").await?;
             tokio::fs::write(&path, &bytes)
                 .await
                 .context("saving the screenshot")?;
@@ -576,7 +731,23 @@ impl BrowserSessionServer {
         let sessions = self.ctx.sessions().await?;
         let session_id = required_str(&args, "sessionId")?.to_string();
         let page = sessions.active_page(&session_id).await?;
-        let tree = snapshot::snapshot(&page).await?;
+        let within = match optional_str(&args, "selector") {
+            Some(sel) => {
+                let (css, _) = resolve_and_wait(&page, sel, 5_000).await?;
+                if crate::frames::current().is_some() {
+                    bail!(
+                        "`{sel}` is inside a frame; take the whole snapshot, which shows frames in place"
+                    );
+                }
+                let el = page
+                    .find_element(css.as_str())
+                    .await
+                    .with_context(|| format!("finding `{sel}`"))?;
+                Some(*el.backend_node_id.inner())
+            }
+            None => None,
+        };
+        let tree = snapshot::snapshot(&page, within).await?;
         Ok(ok_text(tree))
     }
 
@@ -589,7 +760,7 @@ impl BrowserSessionServer {
         // CDP Input (trusted events): reliably fires handlers AND grants user
         // activation, so it can open popups/new tabs that a synthetic JS
         // `.click()` cannot. Target a selector's center or explicit x/y.
-        let (aim, label) = if let Some(sel) = optional_str(&args, "selector") {
+        let (mut aim, label) = if let Some(sel) = optional_str(&args, "selector") {
             let timeout = optional_u64(&args, "timeout").unwrap_or(5_000);
             let (css, note) = resolve_and_wait(&page, sel, timeout).await?;
             let aim = aim_at(&page, &css).await?;
@@ -599,12 +770,18 @@ impl BrowserSessionServer {
         } else {
             bail!("click requires either `selector` or both `x` and `y`");
         };
+        let settle = Settle::parse(&page, &args).await?;
         let before = before_action(&page).await;
-        let hit = check_point(&page, aim.at, aim.css.as_deref(), &label).await?;
+        let hit = check_point(&page, &mut aim.at, aim.css.as_deref(), &label).await?;
         click_aim(&page, &aim, MouseButton::Left)
             .await
             .with_context(|| format!("clicking {label}"))?;
-        let after = after_action(&page, before, Some(hit), (&sessions, &session_id)).await;
+        let settled = match settle {
+            Some(s) => Some(s.finish(&page, (&sessions, &session_id)).await),
+            None => None,
+        };
+        let mut after = after_action(&page, before, Some(hit), (&sessions, &session_id)).await;
+        after.settled = settled;
         Ok(ok_text_struct(
             after.render(&format!("Clicked {label}")),
             after,
@@ -633,6 +810,7 @@ impl BrowserSessionServer {
         let repeat = optional_u64(&args, "repeat")
             .unwrap_or(1)
             .clamp(1, MAX_KEY_REPEAT);
+        let settle = Settle::parse(&page, &args).await?;
         let mut trail = Vec::new();
         for i in 0..repeat {
             dispatch_key(&page, &key)
@@ -649,7 +827,12 @@ impl BrowserSessionServer {
             }
         }
         let on = note.map(|n| format!(" on {n}")).unwrap_or_default();
+        let settled = match settle {
+            Some(s) => Some(s.finish(&page, (&sessions, &session_id)).await),
+            None => None,
+        };
         let mut after = after_action(&page, before, None, (&sessions, &session_id)).await;
+        after.settled = settled;
         let times = if repeat > 1 {
             format!(" {repeat} times")
         } else {
@@ -683,7 +866,7 @@ impl BrowserSessionServer {
         let sessions = self.ctx.sessions().await?;
         let session_id = required_str(&args, "sessionId")?.to_string();
         let page = sessions.active_page(&session_id).await?;
-        let (at, label, target) = if let Some(sel) = optional_str(&args, "selector") {
+        let (mut at, label, target) = if let Some(sel) = optional_str(&args, "selector") {
             let timeout = optional_u64(&args, "timeout").unwrap_or(5_000);
             let (css, note) = resolve_and_wait(&page, sel, timeout).await?;
             (
@@ -696,12 +879,18 @@ impl BrowserSessionServer {
         } else {
             bail!("tap requires either `selector` or both `x` and `y`");
         };
+        let settle = Settle::parse(&page, &args).await?;
         let before = before_action(&page).await;
-        let hit = check_point(&page, at, target.as_deref(), &label).await?;
+        let hit = check_point(&page, &mut at, target.as_deref(), &label).await?;
         touch_tap(&page, at)
             .await
             .with_context(|| format!("tapping {label}"))?;
-        let after = after_action(&page, before, Some(hit), (&sessions, &session_id)).await;
+        let settled = match settle {
+            Some(s) => Some(s.finish(&page, (&sessions, &session_id)).await),
+            None => None,
+        };
+        let mut after = after_action(&page, before, Some(hit), (&sessions, &session_id)).await;
+        after.settled = settled;
         Ok(ok_text_struct(
             after.render(&format!("Tapped {label}")),
             after,
@@ -1042,10 +1231,20 @@ impl BrowserSessionServer {
             text.push_str("\n\n");
         }
         let text = text.trim_end().to_string();
-        let summary = if !r.filtered {
+        let summary = if r.page_chars == 0 {
+            "The page has no visible text (still loading, a blank page, or content drawn in a canvas or a cross-origin frame); take_screenshot shows what is there.".to_string()
+        } else if !r.filtered {
             format!(
                 "The page is short ({} characters), so here it is whole.",
                 r.page_chars
+            )
+        } else if r.closest {
+            format!(
+                "Nothing among the page's {} passages ({} characters) clearly answers the question (the best rated {:.2}), so here are the closest {}. The answer may be elsewhere: behind a tab, an accordion or a \"show more\" control, or on another page.",
+                r.total,
+                r.page_chars,
+                r.passages.iter().map(|p| p.relevance).fold(0.0, f64::max),
+                r.passages.len()
             )
         } else if r.passages.is_empty() {
             format!(
@@ -1075,6 +1274,8 @@ impl BrowserSessionServer {
                 passages: r.total,
                 kept: r.passages.len(),
                 filtered: r.filtered,
+                closest: r.closest,
+                note: summary,
             },
         ))
     }
@@ -1418,8 +1619,8 @@ impl BrowserSessionServer {
                         _ => {}
                     }
                     if touch {
-                        let at = aim_at(&page, &css).await?.at;
-                        check_point(&page, at, Some(&css), &el.desc).await?;
+                        let mut at = aim_at(&page, &css).await?.at;
+                        check_point(&page, &mut at, Some(&css), &el.desc).await?;
                         touch_tap(&page, at)
                             .await
                             .with_context(|| format!("tapping {}", el.desc))?;
@@ -1649,26 +1850,28 @@ impl BrowserSessionServer {
         }
         let page = sessions.active_page(&session_id).await?;
         if let Some(s) = selector {
-            wait_for_selector(&page, &s, timeout).await?;
-            return Ok(ok_text(format!("Matched selector {s}")));
+            let state = SelectorState::parse(optional_str(&args, "state"))?;
+            wait_for_selector_state(&page, &s, state, timeout).await?;
+            return Ok(ok_text(match state {
+                SelectorState::Attached => format!("Matched selector {s}"),
+                SelectorState::Visible => format!("{s} is showing"),
+                SelectorState::Hidden => format!("{s} is gone or hidden"),
+            }));
         }
         if let Some(expr) = expression {
-            // Run like `evaluate` (main world, or isolated on stealth
-            // sessions), until the value is truthy.
-            let stealth = takeover::is_stealth(&session_id).await;
+            // Run like `evaluate` (the page's main world, or the frame's),
+            // until the value is truthy.
             let frame = match optional_str(&args, "frame") {
                 Some(f) => Some(frame_by_url(&page, f).await?),
                 None => None,
             };
-            let wrapped = wrap_expression(&page, &expr, stealth || frame.is_some()).await?;
+            let wrapped = wrap_expression(&page, &expr, frame.is_some()).await?;
             let last = std::sync::Mutex::new(Value::Null);
             let (last, page, wrapped, frame) = (&last, &page, &wrapped, &frame);
             let found = wait_until(
                 || async move {
                     let v = if let Some(frame) = frame {
                         crate::frames::eval(frame, wrapped).await
-                    } else if stealth {
-                        iso_eval_function(page, wrapped).await
                     } else {
                         main_world_eval(page, wrapped).await
                     }
@@ -1693,32 +1896,7 @@ impl BrowserSessionServer {
             return Ok(ok_text(format!("`{expr}` became {last}")));
         }
         let needle = text.unwrap();
-        let body = format!(
-            "function() {{ return document.body && document.body.innerText && document.body.innerText.includes({}); }}",
-            serde_json::to_string(&needle).unwrap()
-        );
-        let page = &page;
-        let body = &body;
-        wait_until(
-            || async move {
-                if iso_eval_top(page, body).await?.as_bool().unwrap_or(false) {
-                    return Ok(true);
-                }
-                for frame in crate::frames::closed(page).await {
-                    if crate::frames::eval(&frame, body)
-                        .await
-                        .ok()
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                    {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            },
-            timeout,
-        )
-        .await?;
+        wait_for_text(&page, &needle, timeout).await?;
         Ok(ok_text(format!("Matched text \"{needle}\"")))
     }
 
@@ -1734,22 +1912,16 @@ impl BrowserSessionServer {
             Some(idx) => sessions.page_at(&session_id, idx as usize).await?,
             None => sessions.active_page(&session_id).await?,
         };
-        // Main world by default — so `window.dataLayer`, `__NEXT_DATA__`, and
-        // other page-author globals are readable. Only stealth sessions
-        // (console-capture toggled OFF → stealth flag present) fall back to an
-        // isolated world, which is invisible to page scripts but can't see those
-        // globals. The session already exposes Runtime via the listener when not
-        // in stealth, so main-world execution costs no extra detectability there.
-        let stealth = takeover::is_stealth(&session_id).await;
+        // The page's main world, so `window.dataLayer`, `__NEXT_DATA__` and
+        // other page-author globals are readable, stealth or not: a plain
+        // `Runtime.evaluate` needs no `Runtime.enable`, so it adds no tell.
         let frame = match optional_str(&args, "frame") {
             Some(f) => Some(frame_by_url(&page, f).await?),
             None => None,
         };
-        let wrapped = wrap_expression(&page, &expression, stealth || frame.is_some()).await?;
+        let wrapped = wrap_expression(&page, &expression, frame.is_some()).await?;
         let value = if let Some(frame) = &frame {
             crate::frames::eval(frame, &wrapped).await
-        } else if stealth {
-            iso_eval_function(&page, &wrapped).await
         } else {
             main_world_eval(&page, &wrapped).await
         }
@@ -1767,21 +1939,20 @@ impl BrowserSessionServer {
             .min(MAX_PAUSE_MS);
         // A fresh load, watched from its start so its requests are counted.
         let inflight = InFlight::watch(&page).await?;
-        let load = async {
-            match optional_str(&args, "url") {
-                Some(url) => {
-                    let nav = NavigateParams::builder()
-                        .url(url.to_string())
-                        .build()
-                        .map_err(|e| anyhow!("NavigateParams: {e}"))?;
-                    page.goto(nav).await.context("Page.navigate").map(|_| ())
-                }
-                None => page.reload().await.context("Page.reload").map(|_| ()),
-            }
+        let target = match optional_str(&args, "url") {
+            Some(url) => navigation::Target::Url(url),
+            None => navigation::Target::Reload,
         };
-        tokio::time::timeout(Duration::from_millis(timeout), load)
-            .await
-            .map_err(|_| anyhow!("the page didn't finish loading within {timeout}ms"))??;
+        let loaded = navigation::load(
+            &page,
+            target,
+            navigation::Until::Load,
+            Duration::from_millis(timeout),
+        )
+        .await?;
+        if loaded.still_loading {
+            bail!("the page didn't finish loading within {timeout}ms");
+        }
         inflight.idle(timeout).await;
         drop(inflight);
         let v = iso_eval_function(&page, crate::measure::COLLECT_JS).await?;
@@ -2083,7 +2254,12 @@ impl BrowserSessionServer {
             },
         )
         .await?;
-        let body = if entries.is_empty() {
+        // A stealth session captures none, and an empty list would read as
+        // "no errors": say why instead.
+        let note = takeover::is_stealth(&session_id)
+            .await
+            .then(|| CONSOLE_OFF_NOTE.to_string());
+        let mut body = if entries.is_empty() {
             "(no console messages)".to_string()
         } else {
             entries
@@ -2095,6 +2271,9 @@ impl BrowserSessionServer {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        if let Some(n) = &note {
+            body = format!("{n}\n\n{body}");
+        }
         let messages = entries
             .into_iter()
             .filter_map(|e| match e {
@@ -2102,7 +2281,7 @@ impl BrowserSessionServer {
                 _ => None,
             })
             .collect();
-        Ok(ok_text_struct(body, ConsoleOut { messages }))
+        Ok(ok_text_struct(body, ConsoleOut { messages, note }))
     }
 
     async fn list_network_requests(&self, args: JsonObject) -> Result<Structured<NetworkOut>> {
@@ -2599,9 +2778,28 @@ struct PagesOut {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 struct NavigateOut {
     /// The page's URL after any redirects.
     url: String,
+    /// The page's title.
+    title: String,
+    /// The HTTP status of the page's document, when Chrome knows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+    /// "challenge" when the page is a bot check (Cloudflare, DataDome, an
+    /// access-denied wall) instead of the site's content; "login" when it
+    /// shows a sign-in form.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocked: Option<String>,
+    /// The page showed but hadn't finished loading within `timeout`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    still_loading: bool,
+    /// Files downloaded: the URL itself when it's a file the site sends as
+    /// an attachment (the tab then stays where it was), or ones the page
+    /// started.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    downloads: Vec<crate::downloads::DownloadOut>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -2685,6 +2883,12 @@ struct ReadOut {
     kept: usize,
     /// False when the page was short enough to return whole, without Jev.
     filtered: bool,
+    /// True when no passage clearly answered the question, so `text` holds
+    /// the closest few instead.
+    closest: bool,
+    /// What was returned and why, in a sentence: the page returned whole,
+    /// how much was kept, or why nothing was.
+    note: String,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -2815,7 +3019,14 @@ struct VisitsOut {
 #[derive(Serialize, JsonSchema)]
 struct ConsoleOut {
     messages: Vec<logs::ConsoleEntry>,
+    /// Why the list may be empty: console capture is off in stealth
+    /// sessions, which is the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
+
+/// What `list_console_messages` says on a stealth session.
+const CONSOLE_OFF_NOTE: &str = "Console capture is off: this session is in stealth (the default), so the page's console messages and uncaught errors aren't recorded. configure_session({ sessionId, stealth: false }) turns capture on within about 2 s, for messages from then on, at the cost of a CDP tell some bot detection (Kasada) sees. Network logs are recorded either way.";
 
 #[derive(Serialize, JsonSchema)]
 struct NetworkOut {
@@ -2854,9 +3065,9 @@ impl SessionSettingsOut {
 /// What turning stealth on or off trades away.
 fn stealth_note(enabled: bool) -> &'static str {
     if enabled {
-        "Stealth ON: listener Runtime disabled — no CDP Runtime.enable tell (passes CDP-based bot detection), but console capture is off and `evaluate` runs in an isolated world (can't read page globals like window.dataLayer). Load/navigate pages in this mode to pass bot gates."
+        "Stealth on: the page never sees Runtime enabled (the CDP tell bot detection such as Kasada looks for), and console messages aren't captured. evaluate still runs in the page's main world. Network logs are unaffected."
     } else {
-        "Stealth OFF: listener Runtime enabled — console capture on and `evaluate` runs in the main world (reads window.dataLayer etc.), but the CDP Runtime.enable tell is present (may be bot-flagged on a fresh page load)."
+        "Stealth off: console messages and uncaught errors are captured from about 2 s from now, and the CDP Runtime.enable tell is present, so bot detection may flag the session (Kasada blocks it)."
     }
 }
 
@@ -3288,12 +3499,12 @@ async fn raw_call(
 /// throws, yet none of the input runs (it can't run twice, and a runtime
 /// `SyntaxError` like `JSON.parse('x')` isn't mistaken for a parse failure).
 /// `Runtime.compileScript` would be cleaner but requires `Runtime.enable`.
-async fn wrap_expression(page: &Page, expression: &str, stealth: bool) -> Result<String> {
+async fn wrap_expression(page: &Page, expression: &str, isolated: bool) -> Result<String> {
     let trimmed = expression.trim().trim_end_matches(';').trim_end();
     // Newlines so a trailing `// comment` can't swallow the closing paren.
     let body = format!("return (\n{trimmed}\n);");
     let probe = format!("function() {{ return true; async function probe() {{ {body} }} }}");
-    let parses = if stealth {
+    let parses = if isolated {
         iso_eval_function(page, &probe).await
     } else {
         main_world_eval(page, &probe).await
@@ -3804,8 +4015,8 @@ async fn select_by_hand(page: &Page, css: &str, index: usize) -> Result<bool> {
         return Ok(true);
     }
     let target = format!("jev-ref:{SELECT_PICK}:0");
-    let aim = aim_at(page, &target).await?;
-    check_point(page, aim.at, Some(&target), "the dropdown").await?;
+    let mut aim = aim_at(page, &target).await?;
+    check_point(page, &mut aim.at, Some(&target), "the dropdown").await?;
     click_aim(page, &aim, MouseButton::Left).await?;
     let human = crate::humanize::enabled();
     // A moment for the list to open, and to read it.
@@ -4214,8 +4425,8 @@ async fn radio_options(page: &Page, css: &str) -> Result<Option<Vec<String>>> {
 /// check that it is now the selected one.
 async fn pick_radio(page: &Page, i: usize, label: &str, option: &str) -> Result<()> {
     let target = format!("jev-ref:{RADIO_TARGETS}:{i}");
-    let aim = aim_at(page, &target).await?;
-    check_point(page, aim.at, Some(&target), label).await?;
+    let mut aim = aim_at(page, &target).await?;
+    check_point(page, &mut aim.at, Some(&target), label).await?;
     click_aim(page, &aim, MouseButton::Left)
         .await
         .with_context(|| format!("choosing {option:?} in {label}"))?;
@@ -4278,9 +4489,9 @@ async fn choose_option(page: &Page, css: &str, label: &str, want: Option<&str>) 
             direct: picked == Picked::Directly,
         });
     }
-    let opener = opening_point(page, css).await?;
+    let mut opener = opening_point(page, css).await?;
+    check_point(page, &mut opener.at, opener.css.as_deref(), label).await?;
     let (x, y) = opener.at;
-    check_point(page, opener.at, opener.css.as_deref(), label).await?;
     let mark = MARK_SHOWING_JS
         .replace("@@DEEP@@", jev::DEEP_FIND_JS)
         .replace("@@SEL@@", &js_str(css));
@@ -4355,9 +4566,9 @@ async fn choose_option(page: &Page, css: &str, label: &str, want: Option<&str>) 
         );
     };
     let opt = format!("jev-ref:{OPTION_PICKS}:{i}");
-    let aim = settled_aim(page, &opt).await?;
+    let mut aim = settled_aim(page, &opt).await?;
     let what = format!("the option {:?}", opts[i]);
-    check_point(page, aim.at, Some(&opt), &what).await?;
+    check_point(page, &mut aim.at, Some(&opt), &what).await?;
     click_aim(page, &aim, MouseButton::Left)
         .await
         .with_context(|| format!("clicking {what}"))?;
@@ -4611,8 +4822,8 @@ async fn current_url_title(page: &Page) -> Option<(String, String)> {
 /// Click an element's center through trusted CDP input, naming `label` in
 /// errors — the shared path of `act`'s element clicks.
 async fn click_label(page: &Page, css: &str, label: &str) -> Result<()> {
-    let aim = aim_at(page, css).await?;
-    check_point(page, aim.at, Some(css), label).await?;
+    let mut aim = aim_at(page, css).await?;
+    check_point(page, &mut aim.at, Some(css), label).await?;
     click_aim(page, &aim, MouseButton::Left)
         .await
         .with_context(|| format!("clicking {label}"))?;
@@ -5377,6 +5588,13 @@ struct Hit {
     /// The target is disabled, or ignores clicks along with its parent and
     /// labels, as in a greyed out part of a form.
     dead: bool,
+    /// When something else is at the point: why the target can't be
+    /// reached at all (hidden, no size, clipped by a collapsed container),
+    /// so the error says that instead of blaming what is there.
+    why: Option<String>,
+    /// When something else is at the point but part of the target is clear:
+    /// a point on that part, in the tab's viewport.
+    alt: Option<(f64, f64)>,
 }
 
 const DESCRIBE_JS: &str = concat!(
@@ -5406,25 +5624,46 @@ async fn hit_at(page: &Page, (x, y): (f64, f64), target: Option<&str>) -> Result
         "function() {{ {deep} {desc} var base = globalThis.__bsBase || {{ x: 0, y: 0 }}; \
          var x = {x} - base.x, y = {y} - base.y, sel = {sel}; \
          if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return {{ off: true }}; \
-         var el = document.elementFromPoint(x, y), ox = 0, oy = 0; \
-         for (var i = 0; el && i < 10; i++) {{ \
-           if (el.shadowRoot) {{ var inner = el.shadowRoot.elementFromPoint(x - ox, y - oy); \
-             if (inner && inner !== el) {{ el = inner; continue; }} }} \
-           if (el.tagName === 'IFRAME') {{ var d = null; try {{ d = el.contentDocument; }} catch (e) {{}} \
-             if (d) {{ var r = el.getBoundingClientRect(); ox += r.left + el.clientLeft; oy += r.top + el.clientTop; \
-               var inside = d.elementFromPoint(x - ox, y - oy); if (inside) {{ el = inside; continue; }} }} }} \
-           break; }} \
+         var pick = function(x, y) {{ var el = document.elementFromPoint(x, y), ox = 0, oy = 0; \
+           for (var i = 0; el && i < 10; i++) {{ \
+             if (el.shadowRoot) {{ var inner = el.shadowRoot.elementFromPoint(x - ox, y - oy); \
+               if (inner && inner !== el) {{ el = inner; continue; }} }} \
+             if (el.tagName === 'IFRAME') {{ var d = null; try {{ d = el.contentDocument; }} catch (e) {{}} \
+               if (d) {{ var r = el.getBoundingClientRect(); ox += r.left + el.clientLeft; oy += r.top + el.clientTop; \
+                 var inside = d.elementFromPoint(x - ox, y - oy); if (inside) {{ el = inside; continue; }} }} }} \
+             break; }} \
+           return el; }}; \
          var up = function(n) {{ return n.parentNode || n.host || (n.defaultView && n.defaultView.frameElement) || null; }}; \
          var within = function(a, b) {{ for (var n = a; n; n = up(n)) if (n === b) return true; return false; }}; \
          var h = sel ? __bsDeep(sel) : null, target = h && h.el; \
-         var bare = el && (el.tagName === 'BODY' || el.tagName === 'HTML'); \
-         var ok = !target || !el || within(el, target) || (!bare && within(target, el)); \
-         if (!ok) {{ for (var n = el; n; n = up(n)) if (n.tagName === 'LABEL') {{ \
-           ok = n.control === target || within(target, n); break; }} }} \
+         var lands = function(el) {{ var bare = el && (el.tagName === 'BODY' || el.tagName === 'HTML'); \
+           var ok = !target || !el || within(el, target) || (!bare && within(target, el)); \
+           if (!ok) {{ for (var n = el; n; n = up(n)) if (n.tagName === 'LABEL') {{ \
+             ok = n.control === target || within(target, n); break; }} }} \
+           return ok; }}; \
+         var el = pick(x, y), ok = lands(el); \
          var pe = function(n) {{ return getComputedStyle(n).pointerEvents === 'none'; }}; \
          var dead = !!target && target.nodeType === 1 && ((target.matches && target.matches(':disabled')) || \
            (pe(target) && target.parentElement && pe(target.parentElement) && !(target.labels && [].some.call(target.labels, function(l) {{ return !pe(l); }})))); \
-         return {{ hit: __bsDesc(el), ok: ok, dead: dead }}; }}",
+         var why = null, alt = null; \
+         if (!ok && target && target.nodeType === 1 && target.ownerDocument === document) {{ \
+           var cs = getComputedStyle(target), r = target.getBoundingClientRect(); \
+           if (cs.visibility === 'hidden' || cs.visibility === 'collapse') why = 'is hidden (visibility: ' + cs.visibility + ')'; \
+           else if (r.width < 1 || r.height < 1) why = 'has no size (collapsed or not laid out)'; \
+           for (var a = target; !why && a && a.nodeType === 1; a = a.parentElement || (a.getRootNode().host || null)) \
+             if (parseFloat(getComputedStyle(a).opacity) === 0) why = 'is invisible (opacity 0' + (a === target ? '' : ' on ' + __bsDesc(a)) + ')'; \
+           for (var c = target.parentElement; !why && c && c !== document.body; c = c.parentElement) {{ \
+             var s = getComputedStyle(c); \
+             if (s.overflowX === 'visible' && s.overflowY === 'visible') continue; \
+             var cr = c.getBoundingClientRect(); \
+             if (Math.min(r.bottom, cr.bottom) - Math.max(r.top, cr.top) < 1 || Math.min(r.right, cr.right) - Math.max(r.left, cr.left) < 1) \
+               why = 'is cut off by ' + __bsDesc(c) + ', which clips it (a collapsed section, or scrolled out of it); open or scroll that first'; }} \
+           if (!why) {{ var spots = [[.5, .2], [.5, .8], [.2, .5], [.8, .5], [.25, .25], [.75, .25], [.25, .75], [.75, .75]]; \
+             for (var k = 0; k < spots.length && !alt; k++) {{ \
+               var px = r.left + r.width * spots[k][0], py = r.top + r.height * spots[k][1]; \
+               if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight) continue; \
+               if (lands(pick(px, py))) alt = [px + base.x, py + base.y]; }} }} }} \
+         return {{ hit: __bsDesc(el), ok: ok, dead: dead, why: why, alt: alt}}; }}",
         deep = jev::DEEP_FIND_JS,
         desc = DESCRIBE_JS,
         sel = target.map_or("null".to_string(), |t| serde_json::to_string(t)
@@ -5440,6 +5679,11 @@ async fn hit_at(page: &Page, (x, y): (f64, f64), target: Option<&str>) -> Result
         ok: v.get("ok").and_then(Value::as_bool).unwrap_or(true),
         off: v.get("off").and_then(Value::as_bool).unwrap_or(false),
         dead: v.get("dead").and_then(Value::as_bool).unwrap_or(false),
+        why: v.get("why").and_then(Value::as_str).map(str::to_string),
+        alt: v
+            .get("alt")
+            .and_then(Value::as_array)
+            .and_then(|a| Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?))),
     })
 }
 
@@ -5450,10 +5694,11 @@ async fn hit_at(page: &Page, (x, y): (f64, f64), target: Option<&str>) -> Result
 /// `click`, `tap` and `act`. Returns what is at the point.
 async fn check_point(
     page: &Page,
-    at: (f64, f64),
+    point: &mut (f64, f64),
     target: Option<&str>,
     label: &str,
 ) -> Result<String> {
+    let at = *point;
     // Inside a frame, the page around it can still cover the point (a
     // cookie banner over an embedded form): it has to reach a frame there.
     if crate::frames::current().is_some() {
@@ -5496,6 +5741,18 @@ async fn check_point(
         bail!("{label} can't be clicked: the page has it disabled (greyed out, ignores clicks)");
     }
     if !hit.ok {
+        if let Some(why) = &hit.why {
+            bail!("{label} {why}, so nothing was clicked");
+        }
+        // Part of it is clear (a badge or a sticky bar over its middle):
+        // aim there instead.
+        if let Some(alt) = hit.alt {
+            let again = hit_at(page, alt, target).await?;
+            if again.ok && !again.off {
+                *point = alt;
+                return Ok(again.hit);
+            }
+        }
         bail!(
             "{label} is covered by {} at ({:.0}, {:.0}), so nothing was clicked; close or remove what covers it (a popup, banner or overlay), or target that element if it is what you meant",
             hit.hit,
@@ -5547,6 +5804,13 @@ struct AfterAction {
     /// select_option or click.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     options: Option<Vec<String>>,
+    /// With `waitFor`: how the wait after the action went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settled: Option<String>,
+    /// Files the session's pages downloaded since its last report: this
+    /// action's, or ones still running at the last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    downloads: Vec<crate::downloads::DownloadOut>,
 }
 
 const AFTER_ACTION_SETTLE_MS: u64 = 250;
@@ -5711,6 +5975,7 @@ async fn after_action(
     tokio::time::sleep(Duration::from_millis(AFTER_ACTION_SETTLE_MS)).await;
     follow_focus(page).await;
     let answered = sessions.take_dialogs(session_id);
+    let downloads = session_downloads(sessions, session_id).await;
     let rejected = rejected_fields(page).await;
     let changed = typed_changed(page).await;
     let decl = format!(
@@ -5786,7 +6051,24 @@ async fn after_action(
         answered,
         rejected,
         changed,
+        settled: None,
+        downloads,
     }
+}
+
+/// The session's downloads not reported yet, after waiting a moment
+/// ([`crate::downloads::FINISH_WAIT`]) for ones under way to finish.
+async fn session_downloads(
+    sessions: &crate::sessions::SessionManager,
+    session_id: &str,
+) -> Vec<crate::downloads::DownloadOut> {
+    let tabs = sessions.tab_ids(session_id).await;
+    let dl = sessions.downloads();
+    if dl.any_new(session_id, &tabs) {
+        dl.wait(session_id, &tabs, false, crate::downloads::FINISH_WAIT)
+            .await;
+    }
+    dl.take(session_id, &tabs)
 }
 
 impl AfterAction {
@@ -5833,6 +6115,11 @@ impl AfterAction {
                 option_list(o)
             ));
         }
+        if let Some(w) = &self.settled {
+            s.push(' ');
+            s.push_str(w);
+        }
+        s.push_str(&crate::downloads::describe(&self.downloads));
         s
     }
 }
@@ -6235,12 +6522,224 @@ async fn wait_for_selector(page: &Page, selector: &str, timeout_ms: u64) -> Resu
     }
 }
 
-/// Requests a tab has in flight, counted from Chrome's network events from
+/// Wait until `needle` shows in the visible text of the tab's top document
+/// or one of the frames page scripts can't reach. The check of wait_for's
+/// `text` and of `waitFor.text` after an action.
+async fn wait_for_text(page: &Page, needle: &str, timeout_ms: u64) -> Result<()> {
+    let body = text_shown_fn(needle);
+    let body = &body;
+    wait_until(
+        || async move {
+            if iso_eval_top(page, body).await?.as_bool().unwrap_or(false) {
+                return Ok(true);
+            }
+            for frame in crate::frames::closed(page).await {
+                if crate::frames::eval(&frame, body)
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        },
+        timeout_ms,
+    )
+    .await
+}
+
+/// What a selector wait waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectorState {
+    /// Something matches, shown or not.
+    Attached,
+    /// Something matches and shows: it has a box, and isn't
+    /// `visibility: hidden` or see-through.
+    Visible,
+    /// Nothing that matches shows (a spinner or a dialog gone).
+    Hidden,
+}
+
+impl SelectorState {
+    fn parse(s: Option<&str>) -> Result<Self> {
+        Ok(match s.unwrap_or("attached") {
+            "attached" => Self::Attached,
+            "visible" => Self::Visible,
+            "hidden" => Self::Hidden,
+            other => bail!("unknown state `{other}` (use attached, visible or hidden)"),
+        })
+    }
+}
+
+/// [`wait_for_selector`], or for a match to show or to be gone. Showing and
+/// gone are judged in the frame the call works in, else the top document.
+async fn wait_for_selector_state(
+    page: &Page,
+    selector: &str,
+    state: SelectorState,
+    timeout_ms: u64,
+) -> Result<()> {
+    if state == SelectorState::Attached {
+        return wait_for_selector(page, selector, timeout_ms).await;
+    }
+    let decl = format!(
+        "function() {{ {deep} var h = __bsDeep({css}), el = h && h.el; \
+         var shows = !!el && el.getClientRects().length > 0 && \
+           getComputedStyle(el).visibility !== 'hidden' && parseFloat(getComputedStyle(el).opacity) !== 0; \
+         return {want} ? shows : !shows; }}",
+        deep = jev::DEEP_FIND_JS,
+        css = serde_json::to_string(selector).unwrap_or_else(|_| "''".to_string()),
+        want = state == SelectorState::Visible,
+    );
+    let decl = &decl;
+    wait_until(
+        || async move {
+            let v = match crate::frames::current() {
+                Some(frame) => crate::frames::eval(&frame, decl).await,
+                None => iso_eval_top(page, decl).await,
+            };
+            Ok(v?.as_bool().unwrap_or(false))
+        },
+        timeout_ms,
+    )
+    .await
+    .with_context(|| {
+        let what = if state == SelectorState::Visible {
+            "to show"
+        } else {
+            "to go away"
+        };
+        format!("waiting for {selector} {what}")
+    })
+}
+
+/// An action's `waitFor`: what to wait for once it's done, so a page that
+/// updates after a click is read settled, without a fixed pause. Parsed
+/// before the action, so a network wait counts the requests it starts.
+struct Settle {
+    selector: Option<(String, SelectorState)>,
+    text: Option<String>,
+    network: Option<InFlight>,
+    /// Wait for a download to begin and finish.
+    download: bool,
+    timeout_ms: u64,
+}
+
+impl Settle {
+    async fn parse(page: &Page, args: &JsonObject) -> Result<Option<Self>> {
+        let Some(spec) = args.get("waitFor") else {
+            return Ok(None);
+        };
+        let spec = spec
+            .as_object()
+            .ok_or_else(|| anyhow!("`waitFor` must be an object like {{ text: \"Saved\" }}"))?;
+        for key in spec.keys() {
+            if !matches!(
+                key.as_str(),
+                "selector" | "state" | "text" | "networkIdle" | "download" | "timeout"
+            ) {
+                bail!(
+                    "unknown waitFor field {key:?}; it takes selector, state, text, networkIdle, download and timeout"
+                );
+            }
+        }
+        let selector = match optional_str(spec, "selector") {
+            Some(s) => Some((
+                s.to_string(),
+                SelectorState::parse(optional_str(spec, "state"))?,
+            )),
+            None => None,
+        };
+        let text = optional_str(spec, "text").map(str::to_string);
+        let network = if optional_bool(spec, "networkIdle").unwrap_or(false) {
+            Some(InFlight::watch(page).await?)
+        } else {
+            None
+        };
+        let download = optional_bool(spec, "download").unwrap_or(false);
+        if selector.is_none() && text.is_none() && network.is_none() && !download {
+            bail!("`waitFor` needs selector, text, networkIdle: true or download: true");
+        }
+        let timeout_ms = optional_u64(spec, "timeout")
+            .unwrap_or(10_000)
+            .min(MAX_PAUSE_MS);
+        Ok(Some(Self {
+            selector,
+            text,
+            network,
+            download,
+            timeout_ms,
+        }))
+    }
+
+    /// Wait for everything asked, within one timeout, and say how it went.
+    /// The action is done either way, so a wait that runs out is reported,
+    /// not an error: failing would invite doing the action again.
+    async fn finish(
+        self,
+        page: &Page,
+        (sessions, session_id): (&crate::sessions::SessionManager, &str),
+    ) -> String {
+        let started = tokio::time::Instant::now();
+        let left = |started: tokio::time::Instant| {
+            self.timeout_ms
+                .saturating_sub(started.elapsed().as_millis() as u64)
+        };
+        let mut missed = Vec::new();
+        if let Some(inflight) = &self.network {
+            if !inflight.idle(left(started)).await {
+                missed.push("the network to go quiet".to_string());
+            }
+        }
+        if let Some((sel, state)) = &self.selector {
+            if wait_for_selector_state(page, sel, *state, left(started))
+                .await
+                .is_err()
+            {
+                missed.push(match state {
+                    SelectorState::Attached => format!("{sel} to appear"),
+                    SelectorState::Visible => format!("{sel} to show"),
+                    SelectorState::Hidden => format!("{sel} to go away"),
+                });
+            }
+        }
+        if let Some(text) = &self.text {
+            if wait_for_text(page, text, left(started)).await.is_err() {
+                missed.push(format!("\"{text}\" to show"));
+            }
+        }
+        if self.download {
+            let tabs = sessions.tab_ids(session_id).await;
+            let wait = Duration::from_millis(left(started));
+            if !sessions
+                .downloads()
+                .wait(session_id, &tabs, true, wait)
+                .await
+            {
+                missed.push("a download to finish".to_string());
+            }
+        }
+        let secs = started.elapsed().as_secs_f64();
+        if missed.is_empty() {
+            format!("Then the page settled in {secs:.1}s.")
+        } else {
+            format!(
+                "Then waited {secs:.1}s, but timed out waiting for {}; the page may still be updating.",
+                missed.join(" and ")
+            )
+        }
+    }
+}
+
+/// Requests a tab has in flight, tracked from Chrome's network events from
 /// when it was made: resource timing only lists a request once it finishes,
 /// so it can't tell a page waiting on a slow call from one that's done.
 struct InFlight {
-    count: Arc<std::sync::atomic::AtomicI64>,
-    last_change: Arc<std::sync::Mutex<tokio::time::Instant>>,
+    /// Each open request's start, by request id.
+    open: Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>>,
+    last_start: Arc<std::sync::Mutex<tokio::time::Instant>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -6252,55 +6751,61 @@ impl InFlight {
         page.execute(EnableParams::default())
             .await
             .context("Network.enable")?;
-        let count = Arc::new(std::sync::atomic::AtomicI64::new(0));
-        let last_change = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
-        let bump = |count: Arc<std::sync::atomic::AtomicI64>,
-                    last: Arc<std::sync::Mutex<tokio::time::Instant>>,
-                    by: i64| {
-            move || {
-                count.fetch_add(by, std::sync::atomic::Ordering::SeqCst);
-                *last.lock().expect("unpoisoned") = tokio::time::Instant::now();
-            }
-        };
+        let open: Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>> =
+            Default::default();
+        let last_start = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
         let mut tasks = Vec::new();
         let mut sent = page.event_listener::<EventRequestWillBeSent>().await?;
-        let on = bump(count.clone(), last_change.clone(), 1);
+        let (o, l) = (open.clone(), last_start.clone());
         tasks.push(tokio::spawn(async move {
-            while sent.next().await.is_some() {
-                on();
+            while let Some(ev) = sent.next().await {
+                let now = tokio::time::Instant::now();
+                // A redirect reuses its request's id; its start stands.
+                o.lock()
+                    .expect("unpoisoned")
+                    .entry(ev.request_id.inner().clone())
+                    .or_insert(now);
+                *l.lock().expect("unpoisoned") = now;
             }
         }));
         let mut done = page.event_listener::<EventLoadingFinished>().await?;
-        let on = bump(count.clone(), last_change.clone(), -1);
+        let o = open.clone();
         tasks.push(tokio::spawn(async move {
-            while done.next().await.is_some() {
-                on();
+            while let Some(ev) = done.next().await {
+                o.lock().expect("unpoisoned").remove(ev.request_id.inner());
             }
         }));
         let mut failed = page.event_listener::<EventLoadingFailed>().await?;
-        let on = bump(count.clone(), last_change.clone(), -1);
+        let o = open.clone();
         tasks.push(tokio::spawn(async move {
-            while failed.next().await.is_some() {
-                on();
+            while let Some(ev) = failed.next().await {
+                o.lock().expect("unpoisoned").remove(ev.request_id.inner());
             }
         }));
         Ok(Self {
-            count,
-            last_change,
+            open,
+            last_start,
             tasks,
         })
     }
 
-    /// Wait until nothing has been in flight for [`NETWORK_QUIET_MS`], up to
-    /// `timeout_ms`. False if it never went quiet.
+    /// Wait until no request has started for [`NETWORK_QUIET_MS`] and none
+    /// younger than [`LONG_REQUEST_MS`] is still open, up to `timeout_ms`.
+    /// Older ones are long polls, streams or trackers that never answer,
+    /// which would otherwise hold every wait to its end. False if it never
+    /// went quiet.
     async fn idle(&self, timeout_ms: u64) -> bool {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             let now = tokio::time::Instant::now();
-            let quiet = now - *self.last_change.lock().expect("unpoisoned");
-            if self.count.load(std::sync::atomic::Ordering::SeqCst) <= 0
-                && quiet >= Duration::from_millis(NETWORK_QUIET_MS)
-            {
+            let quiet = now - *self.last_start.lock().expect("unpoisoned");
+            let busy = self
+                .open
+                .lock()
+                .expect("unpoisoned")
+                .values()
+                .any(|&t| now - t < Duration::from_millis(LONG_REQUEST_MS));
+            if !busy && quiet >= Duration::from_millis(NETWORK_QUIET_MS) {
                 return true;
             }
             if now >= deadline {
@@ -6317,6 +6822,57 @@ impl Drop for InFlight {
             t.abort();
         }
     }
+}
+
+/// How long `navigate` waits for a bot check to pass the browser through by
+/// itself before reporting the page blocked.
+const CHALLENGE_WAIT_MS: u64 = 8_000;
+
+/// A request open this long no longer counts against the network going
+/// quiet.
+const LONG_REQUEST_MS: u64 = 5_000;
+
+/// A new file for a saved screenshot or PDF of the session's page: under the
+/// state folder, which the host shares, so a caller that can't take an image
+/// (a sandbox) gets a path; not with the session's logs, which closing it
+/// deletes.
+async fn capture_path(session_id: &str, ext: &str) -> Result<std::path::PathBuf> {
+    let dir = logs::session_dir(&crate::state_dir().join("screenshots"), session_id)?;
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .context("creating the screenshots folder")?;
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    Ok(dir.join(format!("{ms}.{ext}")))
+}
+
+/// How long a navigate that Chrome aborted waits for the download that
+/// usually explains it to begin, and then to finish.
+const DOWNLOAD_BEGIN_WAIT: Duration = Duration::from_secs(2);
+const DOWNLOAD_FINISH_WAIT: Duration = Duration::from_secs(10);
+
+/// `navigate`'s default limit on loading a page, leaving a host's per-call
+/// limit (60 s on Executor) room for several navigations and their waits.
+const NAVIGATE_TIMEOUT_MS: u64 = 15_000;
+
+/// A function for `iso_eval_function` that is true once `needle` shows in
+/// the document's text, open shadow roots' included (web components such as
+/// Home Assistant's cards keep theirs there, out of `innerText`). The shared
+/// check of `wait_for` and `navigate`'s `text`.
+fn text_shown_fn(needle: &str) -> String {
+    format!(
+        "function() {{ var n = {}; \
+         if (document.body && String(document.body.innerText || '').includes(n)) return true; \
+         var hit = false; \
+         var walk = function(root, depth) {{ if (hit || depth > 8) return; \
+           root.querySelectorAll('*').forEach(function(e) {{ if (hit || !e.shadowRoot) return; \
+             var t = ''; for (var i = 0; i < e.shadowRoot.children.length; i++) t += (e.shadowRoot.children[i].innerText || '') + ' '; \
+             if (t.includes(n)) {{ hit = true; return; }} \
+             walk(e.shadowRoot, depth + 1); }}); }}; \
+         walk(document, 0); return hit; }}",
+        serde_json::to_string(needle).unwrap_or_default()
+    )
 }
 
 /// How long without a new request counts as the network gone quiet.
@@ -6357,6 +6913,22 @@ fn tool_defs() -> Vec<Tool> {
         ("minimum", json!(0)),
     ]);
     let num_t = obj(&[("type", Value::String("number".into()))]);
+    // An action's `waitFor` (see Settle).
+    let wait_after_t = obj(&[
+        ("type", Value::String("object".into())),
+        (
+            "properties",
+            json!({
+                "selector": { "type": "string", "description": "CSS selector to wait for." },
+                "state": { "type": "string", "enum": ["attached", "visible", "hidden"], "description": "With selector: attached (default) waits for a match, visible for one that shows, hidden for none showing (a spinner gone)." },
+                "text": { "type": "string", "description": "Text to wait for in the page (case-sensitive)." },
+                "networkIdle": { "type": "boolean", "description": "Wait until the requests the action started go quiet." },
+                "download": { "type": "boolean", "description": "Wait for a download the action starts to begin and finish; the result's `downloads` has the file." },
+                "timeout": { "type": "integer", "minimum": 1, "description": "Milliseconds for all of it, at most 25000. Default 10000." }
+            }),
+        ),
+        ("additionalProperties", json!(false)),
+    ]);
     let url_t = obj(&[
         ("type", Value::String("string".into())),
         ("format", Value::String("uri".into())),
@@ -6475,6 +7047,11 @@ fn tool_defs() -> Vec<Tool> {
                         "Reuse the open session with this name, or open one with the login saved under it; its login is saved under the name on takeover and close.",
                     ),
                     (
+                        "stealth",
+                        &bool_t,
+                        "Stealth, on by default: the page never sees the CDP Runtime.enable tell that bot detection (Kasada) looks for. `false` captures the page's console messages and uncaught errors (list_console_messages) at the cost of that tell. evaluate runs in the page's main world either way, and network logs are recorded either way. configure_session changes it later.",
+                    ),
+                    (
                         "humanize",
                         &bool_t,
                         "Move, click, type and scroll like a person so bot detection that watches input passes: a curved cursor path with held buttons, a typing rhythm, dropdowns chosen with the keyboard, wheel scrolling. Default true; false is faster but detectable. Fixed for the session's life; reopening a named session with it set changes it.",
@@ -6503,7 +7080,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "list_browser_sessions",
-            "List every open browser session on the shared Chrome, sorted by sessionId, including ones opened by other agents; it takes no arguments. Use it to recover a lost sessionId or to find sessions left open; don't use it to see the tabs inside one session (list_pages) or saved logins (list_browser_states). activeUrl is null for a session with no tabs. The list is empty if none are open.",
+            "List every open browser session on the shared Chrome, sorted by sessionId, including ones opened by other agents; it takes no arguments. Use it to recover a lost sessionId or to find sessions left open; don't use it to see the tabs inside one session (list_pages) or saved logins (list_browser_states). Each comes with its `name` if it was opened under one, and `createdAt` and `lastUsedAt` (RFC 3339): a session no tool has used for a while is closed by the idle reaper, so an old `lastUsedAt` marks one about to go. activeUrl is null for a session with no tabs. The list is empty if none are open.",
             empty_obj_schema(),
             read_only(),
         ),
@@ -6551,23 +7128,32 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "navigate",
-            "Load a URL in the session's active tab and return once the page's load event fires, or with `waitUntil: networkidle` once its requests go quiet, or once `text` shows. Use new_page instead to keep the current page and load the URL in a new tab. If every tab was closed, a new one is opened. `url` must be absolute (https://, http://, data:, about:); `timeout` bounds only the wait for the load event. The returned url is the final one after any redirects. Fails with Chrome's net error (e.g. net::ERR_NAME_NOT_RESOLVED) if the page can't load, or if `timeout` passes first, in which case the page may still be loading.",
+            "Load a URL in the session's active tab (or, with `reload`, the current page again) and return once the page's load event fires, or with `waitUntil: networkidle` once its requests go quiet, or once `text` shows. Use new_page instead to keep the current page and load the URL in a new tab. If every tab was closed, a new one is opened. `url` must be absolute (https://, http://, data:, about:); the same URL as the current one loads it again, and one that differs only in its #fragment changes the fragment without loading. Returns the final url after any redirects, the page's `title`, the HTTP `status` of its document, `blocked` (\"challenge\" for a bot check or access-denied wall, \"login\" for a sign-in form) so a separate look at the page isn't needed (a bot check that passes the browser on by itself, as DataDome's and Cloudflare's often do, is waited out for up to 8 s first), `downloads` when the URL is a file the site sends as an attachment (it downloads, the tab stays where it was, and the call succeeds) or the page starts one, and `stillLoading` when the page showed but hadn't finished within `timeout` (not an error: its content is there, a slow image or script held the load event). Fails with Chrome's net error (e.g. net::ERR_NAME_NOT_RESOLVED) if the page can't load, or if the site doesn't answer within `timeout`; the session stays open either way. Inside the browser's container, localhost is the container itself.",
             object_schema(
                 &[
                     session_id,
-                    ("url", &url_t, "Absolute URL to load, including the scheme."),
+                    (
+                        "url",
+                        &url_t,
+                        "Absolute URL to load, including the scheme. Leave out with `reload`.",
+                    ),
+                    (
+                        "reload",
+                        &bool_t,
+                        "Load the current page again instead of a URL, as the browser's reload button does. Default false.",
+                    ),
                     (
                         "timeout",
                         &pos_int_t,
-                        "Milliseconds to wait for the load event before failing. Default: no limit.",
+                        "Milliseconds to wait for the page, from the request to `waitUntil`'s event. A site that hasn't answered by then fails; a page that is showing but still loading returns with `stillLoading`. Default 15000.",
                     ),
                     (
                         "waitUntil",
                         &obj(&[
                             ("type", Value::String("string".into())),
-                            ("enum", json!(["load", "networkidle"])),
+                            ("enum", json!(["domcontentloaded", "load", "networkidle"])),
                         ]),
-                        "`load` (default) returns at the load event; `networkidle` also waits until no new request has started for 500ms, for pages that render themselves after loading.",
+                        "`load` (default) returns at the load event; `domcontentloaded` as soon as the HTML is parsed, without waiting for images, for a quick look at pages with slow ads or trackers; `networkidle` also waits after the load event until no new request has started for 500ms (requests open over 5 s, like long polls, don't count), for pages that render themselves after loading.",
                     ),
                     (
                         "text",
@@ -6580,16 +7166,24 @@ fn tool_defs() -> Vec<Tool> {
                         "Milliseconds to wait for `waitUntil: networkidle` or `text` after the load event, at most 25000. Default 10000.",
                     ),
                 ],
-                &["sessionId", "url"],
+                &["sessionId"],
             ),
             writes(false, true),
         ),
         tool(
             "take_screenshot",
-            "Capture a PNG of the session's active tab, or one element of it, and return it as an image or, with `save`, as a file path. Use it when visual layout, styling or images matter; use take_snapshot for a cheaper text view of the page's structure, and evaluate to read specific values. `fullPage` captures the whole scrollable page instead of the visible viewport, which can make a very large image on long pages. It reads the page without changing it. Returns the image plus a caption with its size in bytes.",
+            "Capture a PNG of the session's active tab, or one element of it, and return it as an image or, with `save`, as a file path. Use it when visual layout, styling or images matter; use take_snapshot for a cheaper text view of the page's structure, and evaluate to read specific values. `fullPage` captures the whole scrollable page instead of the visible viewport, which can make a very large image on long pages. It reads the page without changing it. Returns the image plus a caption with its size in bytes. With `format: \"pdf\"` it prints the page to a PDF file instead (Page.printToPDF, backgrounds included) and returns { path, bytes }, for receipts, invoices and articles to keep.",
             object_schema(
                 &[
                     session_id,
+                    (
+                        "format",
+                        &obj(&[
+                            ("type", Value::String("string".into())),
+                            ("enum", json!(["png", "pdf"])),
+                        ]),
+                        "`png` (default) for a screenshot; `pdf` to print the whole page to a PDF file under $STATE_DIR/screenshots/ (no fullPage, selector or scale).",
+                    ),
                     (
                         "fullPage",
                         &bool_t,
@@ -6638,8 +7232,18 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "take_snapshot",
-            "Return the accessibility tree of the session's active tab as indented text: each node's role and name (links, buttons, headings, form fields and their labels, and current values), nested by structure. A control the page gives no name shows what its icon is, as `button (icon \"trash\")`, read from the icon's markup. Use it to find what's on the page and what to click or type into, far more cheaply than take_screenshot; use take_screenshot when visual layout matters, and evaluate for data not shown as text. It reads the page without changing it and returns the whole tree, so a large page gives long output.",
-            object_schema(&[session_id], &["sessionId"]),
+            "Return the accessibility tree of the session's active tab as indented text: each node's role and name (links, buttons, headings, form fields and their labels, and current values), nested by structure. A control the page gives no name shows what its icon is, as `button (icon \"trash\")`, read from the icon's markup. Use it to find what's on the page and what to click or type into, far more cheaply than take_screenshot; use take_screenshot when visual layout matters, and evaluate for data not shown as text. It reads the page without changing it and returns the whole tree, so a large page gives long output: pass `selector` for one part of it. Wrappers that say nothing (unnamed generic nodes) and per-line text boxes are left out.",
+            object_schema(
+                &[
+                    session_id,
+                    (
+                        "selector",
+                        &str_t,
+                        "Only the tree under this element (CSS, or plain words as the other tools take them), e.g. a form, a dialog or a product list. Default: the whole page.",
+                    ),
+                ],
+                &["sessionId"],
+            ),
             read_only(),
         ),
         tool(
@@ -6696,14 +7300,14 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "read",
-            "Read only the parts of the session's active tab that help answer a question, instead of the whole page: the page's visible text (an open dialog's, when one is showing) is split into passages of about 600 characters under their headings, the Jev decision model rates each one's relevance in parallel requests, and the relevant ones come back in page order under `## heading` lines, up to `maxChars`. A long article shrinks to the few sections that matter, saving the agent's context; a page under 8,000 characters comes back whole without asking Jev. Use take_snapshot for the page's structure and controls, and read for its content. Needs TYPESAFE_API_KEY; any Jev problem is an error. It reads the page without changing it.",
+            "Read only the parts of the session's active tab that help answer a question, instead of the whole page: the page's visible text (an open dialog's, when one is showing) is split into passages of about 600 characters under their headings, the Jev decision model rates each one's relevance in parallel requests, and the relevant ones come back in page order under `## heading` lines, up to `maxChars` (a passage that doesn't fit whole is cut). When none looks relevant, the closest three come back with `closest: true`, so the result is never empty on a page with text; `note` says in a sentence what was returned and why. A long article shrinks to the few sections that matter, saving the agent's context; a page under 8,000 characters comes back whole without asking Jev. Use take_snapshot for the page's structure and controls, and read for its content. Needs TYPESAFE_API_KEY; any Jev problem is an error. It reads the page without changing it.",
             object_schema(
                 &[
                     session_id,
                     (
                         "question",
                         &str_t,
-                        "What you want to know from the page, e.g. \"When and why did Japan surrender?\" or \"the refund policy\".",
+                        "What you want to know from the page, as a question or a topic, e.g. \"When and why did Japan surrender?\" or \"the refund policy\". A question rates passages better than a list of keywords.",
                     ),
                     (
                         "maxChars",
@@ -6717,10 +7321,15 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "click",
-            "Click in the session's active tab with real CDP mouse input (trusted events — fires handlers reliably and grants user activation, so it can open popups/new tabs that a JS click can't). Pass a CSS `selector` to click the first match's center, after waiting up to `timeout` for it and scrolling it into view. Plain language works too: a `jev:` prefix (e.g. `jev: the login button`) goes straight to the Jev decision model, and with TYPESAFE_API_KEY configured on the server any selector that matches nothing as CSS is retried as a plain-language goal the same way — the server sends the page's interactive elements to Jev, which picks one (on low confidence or any Jev problem it errors instead of guessing, so nothing is clicked blindly; elements are picked from the page as it is at call time, so wait_for content first if the page is still loading). Or pass both `x` and `y` to click viewport coordinates, which are used only when there is no selector. Don't use evaluate to click: synthetic JS clicks can be ignored by pages. Coordinates outside the viewport are not rejected; the click lands on nothing. A click can submit forms or trigger purchases, like a real user's. Returns a confirmation naming what was clicked, and `rejected`: fields the page refused during the click with their messages (a required field left empty, or the page's own error text), when a form wasn't sent. Fails if the selector matches nothing within `timeout` and Jev can't (or isn't configured to) resolve it, or if neither a selector nor both coordinates are given.",
+            "Click in the session's active tab with real CDP mouse input (trusted events — fires handlers reliably and grants user activation, so it can open popups/new tabs that a JS click can't). Pass a CSS `selector` to click the first match's center, after waiting up to `timeout` for it and scrolling it into view. Plain language works too: a `jev:` prefix (e.g. `jev: the login button`) goes straight to the Jev decision model, and with TYPESAFE_API_KEY configured on the server any selector that matches nothing as CSS is retried as a plain-language goal the same way — the server sends the page's interactive elements to Jev, which picks one (on low confidence or any Jev problem it errors instead of guessing, so nothing is clicked blindly; elements are picked from the page as it is at call time, so wait_for content first if the page is still loading). Or pass both `x` and `y` to click viewport coordinates, which are used only when there is no selector. Don't use evaluate to click: synthetic JS clicks can be ignored by pages. Coordinates outside the viewport are not rejected; the click lands on nothing. A click can submit forms or trigger purchases, like a real user's. Returns a confirmation naming what was clicked, and `rejected`: fields the page refused during the click with their messages (a required field left empty, or the page's own error text), when a form wasn't sent; and `downloads`: files the session's pages downloaded since its last report (a link to a receipt or export), each with the `path` it was saved to, its `name`, `bytes` and `state`. Fails if the selector matches nothing within `timeout` and Jev can't (or isn't configured to) resolve it, or if neither a selector nor both coordinates are given.",
             object_schema(
                 &[
                     session_id,
+                    (
+                        "waitFor",
+                        &wait_after_t,
+                        "What to wait for once the action is done, instead of a fixed pause: { text }, { selector, state }, { networkIdle: true }, { download: true }, or several, e.g. { text: \"Added to cart\" } or { selector: \".spinner\", state: \"hidden\" }. A wait that runs out is reported in the result, not an error, since the action already happened.",
+                    ),
                     (
                         "selector",
                         &str_t,
@@ -6752,6 +7361,11 @@ fn tool_defs() -> Vec<Tool> {
             object_schema(
                 &[
                     session_id,
+                    (
+                        "waitFor",
+                        &wait_after_t,
+                        "What to wait for once the action is done, instead of a fixed pause: { text }, { selector, state }, { networkIdle: true }, { download: true }, or several, e.g. { text: \"Added to cart\" } or { selector: \".spinner\", state: \"hidden\" }. A wait that runs out is reported in the result, not an error, since the action already happened.",
+                    ),
                     (
                         "selector",
                         &str_t,
@@ -6942,6 +7556,11 @@ fn tool_defs() -> Vec<Tool> {
                 &[
                     session_id,
                     (
+                        "waitFor",
+                        &wait_after_t,
+                        "What to wait for once the action is done, instead of a fixed pause: { text }, { selector, state }, { networkIdle: true }, { download: true }, or several, e.g. { text: \"Added to cart\" } or { selector: \".spinner\", state: \"hidden\" }. A wait that runs out is reported in the result, not an error, since the action already happened.",
+                    ),
+                    (
                         "key",
                         &str_t,
                         "Key name in the US layout (Enter, Tab, Escape, Backspace, ArrowDown, Space…), one character, or a combination such as Shift+Tab or Control+a.",
@@ -7025,6 +7644,14 @@ fn tool_defs() -> Vec<Tool> {
                 &[
                     session_id,
                     ("selector", &str_t, "CSS selector to wait for."),
+                    (
+                        "state",
+                        &obj(&[
+                            ("type", Value::String("string".into())),
+                            ("enum", json!(["attached", "visible", "hidden"])),
+                        ]),
+                        "With `selector`: `attached` (default) waits for a match, `visible` for one that shows, `hidden` until none shows (a spinner or dialog gone).",
+                    ),
                     (
                         "text",
                         &str_t,
@@ -7149,7 +7776,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "list_console_messages",
-            "List console messages (console.log, warnings, errors, uncaught exceptions) the session's pages emitted, oldest first, from the most recent `limit`. Use it to debug page errors; use list_network_requests for failed requests. Pass `visit` (a seq from list_visits) to see one page load; without it, messages from every visit are merged and `limit` keeps the newest. It reads logs and changes nothing. Empty unless the listener role is running, nothing is captured while stealth is on, and logs are deleted when the session closes.",
+            "List console messages (console.log, warnings, errors, uncaught exceptions) the session's pages emitted, oldest first, from the most recent `limit`. Use it to debug page errors; use list_network_requests for failed requests. Pass `visit` (a seq from list_visits) to see one page load; without it, messages from every visit are merged and `limit` keeps the newest. It reads logs and changes nothing. Empty unless the listener role is running. Sessions are in stealth by default, which captures nothing (the result's `note` says so): open the session with `stealth: false`, or set it with configure_session, to capture from then on. Logs are deleted when the session closes.",
             object_schema(
                 &[
                     session_id,
@@ -7201,14 +7828,14 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "configure_session",
-            "Read or change a session's settings: stealth, humanized input, CPU and network throttling, and init scripts. With only sessionId it changes nothing and returns every setting (a new session has stealth off, humanize on unless open_browser_session turned it off, no throttling and no init scripts). With any other field it applies just those fields, keeps the rest, and returns the settings that result. Every field is checked before anything changes, so a bad value changes nothing and the error names the field. Settings apply to every tab of the session, open now or opened later (popups included), until changed or the session closes.\n\nStealth: `stealth: true` disables the CDP Runtime domain (removes the Runtime.enable automation tell that anti-bot systems like Cloudflare detect); load and navigate pages in this mode to pass CDP-based bot gates. The cost is no console capture, and `evaluate` runs in an isolated world (can't read page globals like window.dataLayer). `stealth: false` brings both back, with the CDP tell. Typical flow: stealth true, navigate, stealth false, evaluate. Leave it off for sites without bot detection, and read it before evaluate or list_console_messages, whose behavior it changes.\n\nThrottling measures a page as a slow phone or connection sees it (load time, hydration, layout shift, flaky taps); it is in place when this returns, so navigate right after. Typical mid-range phone: cpuThrottlingRate 4 with network \"slow4g\" and useMobileUA on open_browser_session. cpuThrottlingRate 1 and network \"off\" stop throttling.\n\nInit scripts run JavaScript at the start of every page load, before any of the page's own scripts, in the page's main world (the page sees what they define). Use them to record timings or DOM changes from the very first moment of a load (a MutationObserver, PerformanceObserver or console hook writing to a window global you read later with evaluate), or to stub an API before the page uses it. They take effect from each tab's next navigation, not the page already loaded. `addInitScripts` returns their ids in `addedInitScripts`; `removeInitScripts` takes ids from `initScripts`, and fails on an id the session doesn't have. Throttling and init scripts need the listener role, and fail if no tab confirms within 5s.",
+            "Read or change a session's settings: stealth, humanized input, CPU and network throttling, and init scripts. With only sessionId it changes nothing and returns every setting (a new session has stealth on unless open_browser_session turned it off, humanize on unless open_browser_session turned it off, no throttling and no init scripts). With any other field it applies just those fields, keeps the rest, and returns the settings that result. Every field is checked before anything changes, so a bad value changes nothing and the error names the field. Settings apply to every tab of the session, open now or opened later (popups included), until changed or the session closes.\n\nStealth (on by default) keeps the CDP Runtime domain off, so the page never sees the Runtime.enable tell bot detection such as Kasada looks for. Its only cost is console capture: `stealth: false` records the page's console messages and uncaught errors (list_console_messages) from about 2 s later, with the tell present. evaluate runs in the page's main world and network logs are recorded either way.\n\nThrottling measures a page as a slow phone or connection sees it (load time, hydration, layout shift, flaky taps); it is in place when this returns, so navigate right after. Typical mid-range phone: cpuThrottlingRate 4 with network \"slow4g\" and useMobileUA on open_browser_session. cpuThrottlingRate 1 and network \"off\" stop throttling.\n\nInit scripts run JavaScript at the start of every page load, before any of the page's own scripts, in the page's main world (the page sees what they define). Use them to record timings or DOM changes from the very first moment of a load (a MutationObserver, PerformanceObserver or console hook writing to a window global you read later with evaluate), or to stub an API before the page uses it. They take effect from each tab's next navigation, not the page already loaded. `addInitScripts` returns their ids in `addedInitScripts`; `removeInitScripts` takes ids from `initScripts`, and fails on an id the session doesn't have. Throttling and init scripts need the listener role, and fail if no tab confirms within 5s.",
             object_schema(
                 &[
                     session_id,
                     (
                         "stealth",
                         &bool_t,
-                        "true turns stealth on, false turns it off.",
+                        "true turns stealth on (the default); false turns console capture on, with the CDP tell some bot detection sees.",
                     ),
                     (
                         "humanize",
@@ -7477,6 +8104,29 @@ fn object_schema(props: &[(&str, &Value, &str)], required: &[&str]) -> JsonObjec
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    /// The agent docs' tool reference is rendered from these definitions;
+    /// `UPDATE_AGENT_DOC=1 cargo test agent_doc` writes it after a change.
+    #[test]
+    fn agent_doc_is_current() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let reference = crate::agent_doc::render(&tool_defs());
+        let ref_path = root.join("plugin/agents/tool-reference.md");
+        let doc_path = root.join("plugin/agents/browser-session-navigator.md");
+        let doc = std::fs::read_to_string(&doc_path).expect("agent doc");
+        let spliced = crate::agent_doc::splice(&doc, &reference).expect("agent doc markers");
+        if std::env::var_os("UPDATE_AGENT_DOC").is_some() {
+            std::fs::write(&ref_path, &reference).expect("write tool reference");
+            std::fs::write(&doc_path, &spliced).expect("write agent doc");
+            return;
+        }
+        let stale = std::fs::read_to_string(&ref_path).ok().as_deref() != Some(reference.as_str())
+            || doc != spliced;
+        assert!(
+            !stale,
+            "the agent docs' tool reference is out of date; run UPDATE_AGENT_DOC=1 cargo test agent_doc"
+        );
+    }
 
     #[test]
     fn upload_file_names_the_shared_folder() {

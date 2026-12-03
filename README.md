@@ -34,7 +34,8 @@ credentials.
   disk, grouped by page visit, for the agent to read back while debugging.
 - **Gets past bot checks.** No `Runtime.enable` tell, a consistent User-Agent
   and Client Hints, no injected scripts unless you add one, and real mouse and
-  keyboard input. Stealth can be switched on and off per session.
+  keyboard input. Sessions are in stealth by default; turning it off captures
+  console messages, with the CDP tell.
 - **Test like a slow phone.** Throttle a session's CPU and network, and run
   your own script before the page's to time what happens from the first byte.
 - **Drive someone's own Chrome.** A guest grant lets an agent work in a
@@ -207,9 +208,9 @@ turns passkey prompts down, so sites fall back to a password or a code.
 <summary><b>Every tool with its arguments</b></summary>
 
 **Sessions**
-- `open_browser_session({ device?, viewport?, useMobileUA?, userAgent?, name?, humanize? })` → `{ sessionId, pageCount, activeUrl }`: `device` is a preset (`pixel-7`, `galaxy-s23`, `iphone-15`, `iphone-se`, `ipad-air`, `laptop`, `desktop-1080p`) setting the screen, pixel ratio, User-Agent and touch; `useMobileUA` makes it a touch phone (mobile UA, device metrics and a touch screen); `viewport.deviceScaleFactor` sets the pixel ratio and `userAgent` replaces the User-Agent, overriding a preset's; `name` reuses the open session with that name, or opens one with the login saved under it, and saves its login when a takeover finishes and when it closes; `humanize` (default `true`) moves, clicks, types and scrolls like a person so bot detection that watches input passes, and `false` makes input direct and faster (see [Humanized input](docs/how-it-works.md#humanized-input))
+- `open_browser_session({ device?, viewport?, useMobileUA?, userAgent?, name?, humanize?, stealth? })` → `{ sessionId, pageCount, activeUrl }`: `device` is a preset (`pixel-7`, `galaxy-s23`, `iphone-15`, `iphone-se`, `ipad-air`, `laptop`, `desktop-1080p`) setting the screen, pixel ratio, User-Agent and touch; `useMobileUA` makes it a touch phone (mobile UA, device metrics and a touch screen); `viewport.deviceScaleFactor` sets the pixel ratio and `userAgent` replaces the User-Agent, overriding a preset's; `name` reuses the open session with that name, or opens one with the login saved under it, and saves its login when a takeover finishes and when it closes; `humanize` (default `true`) moves, clicks, types and scrolls like a person so bot detection that watches input passes, and `false` makes input direct and faster (see [Humanized input](docs/how-it-works.md#humanized-input)); `stealth` (default `true`) keeps the CDP Runtime tell away from the page; `false` captures console messages, with the tell
 - `close_browser_session({ sessionId })`: safe to call twice; a named session saves its login first
-- `list_browser_sessions()`
+- `list_browser_sessions()` → `[{ sessionId, pageCount, activeUrl, name?, createdAt?, lastUsedAt? }]`
 
 **Tabs**
 - `new_page({ sessionId, url? })`: opens a tab; later calls act on it
@@ -218,17 +219,17 @@ turns passkey prompts down, so sites fall back to a password or a code.
 - `close_tab({ sessionId, tabIndex })`
 
 **Navigation**
-- `navigate({ sessionId, url, timeout?, waitUntil?, text?, settleTimeout? })`: returns after the load event, or with `waitUntil: "networkidle"` once requests go quiet, or once `text` shows, for pages that render themselves after loading
+- `navigate({ sessionId, url | reload, timeout?, waitUntil?, text?, settleTimeout? })` → `{ url, title, status?, blocked?, stillLoading? }`: returns after the load event (`waitUntil: "domcontentloaded"` sooner), or with `waitUntil: "networkidle"` once requests go quiet, or once `text` shows, for pages that render themselves after loading. Reports the HTTP status and `blocked: "challenge" | "login"` for a bot check or sign-in form, after waiting up to 8 s for a bot check that clears itself; a hash-only change returns at once, and a page still loading after `timeout` (default 15 s) comes back with `stillLoading` instead of an error
 
 **Seeing the page**
-- `take_screenshot({ sessionId, fullPage?, selector?, scale?, save? })`: a PNG of the screen, the whole page or one element; `save` writes it under `$STATE_DIR/screenshots/<sessionId>/`, kept after the session closes, and returns `{ path, bytes }` instead, for callers that can't take an image
-- `take_snapshot({ sessionId })`: the accessibility tree as indented text; an unnamed control shows what its icon is, as `button (icon "trash")`
+- `take_screenshot({ sessionId, format?, fullPage?, selector?, scale?, save? })`: a PNG of the screen, the whole page or one element; `save` writes it under `$STATE_DIR/screenshots/<sessionId>/`, kept after the session closes, and returns `{ path, bytes }` instead, for callers that can't take an image; `format: "pdf"` prints the page to a PDF file there instead
+- `take_snapshot({ sessionId, selector? })`: the accessibility tree as indented text, or with `selector` only one part of it; an unnamed control shows what its icon is, as `button (icon "trash")`, and empty wrappers and per-line text boxes are left out
 - `ask({ sessionId, question, options? })` → `{ answer, probability, probabilities? }`: asks Jev about the page as it is now, yes/no or which of your `options` fits, in one cheap call
-- `read({ sessionId, question, maxChars? })` → `{ text, pageChars, passages, kept, filtered }`: only the passages of the page that help answer `question`, under their headings; a page under 8,000 characters comes back whole
+- `read({ sessionId, question, maxChars? })` → `{ text, note, pageChars, passages, kept, filtered, closest }`: only the passages of the page that help answer `question`, under their headings; a page under 8,000 characters comes back whole, and when nothing looks relevant the closest three come back with `closest: true`
 
 **Acting on it** (real CDP input, not synthetic JavaScript events)
 - `act({ sessionId, goal, values?, maxSteps? })` → `{ status, goal, steps, url, title }`: a Jev-driven loop toward a goal — click, type (from `values`), select, scroll, wait or back per step, checking goal-met, dead-end, login and error walls each round until it finishes, gets stuck or runs out of budget
-- `click({ sessionId, selector | x,y, timeout? })` → `{ url, title, navigated, focused, dialog?, hit }`: `selector` may be plain language or a `jev:<goal>` — the Jev decision model picks the element (see [Picking elements with Jev](docs/jev.md)). Fails, naming the element in the way, when a popup or overlay covers the target or the point is off the screen, and otherwise says where the page is after: its URL, whether it navigated, the focused element and an open dialog. `tap`, `swipe` and `press_key` report the same
+- `click({ sessionId, selector | x,y, timeout?, waitFor? })` → `{ url, title, navigated, focused, dialog?, hit, downloads? }`: files the session downloaded since its last report come back in `downloads` (`{ path, name, bytes, state }`), saved under `$STATE_DIR/downloads/<sessionId>/` and kept after it closes; `selector` may be plain language or a `jev:<goal>` — the Jev decision model picks the element (see [Picking elements with Jev](docs/jev.md)). Fails, naming the element in the way, when a popup or overlay covers the target or the point is off the screen, and otherwise says where the page is after: its URL, whether it navigated, the focused element and an open dialog. `tap`, `swipe` and `press_key` report the same
 - `tap({ sessionId, selector | x,y, timeout? })`: a finger tap (touch events), for mobile sessions
 - `swipe({ sessionId, selector? | x,y?, direction? | toX,toY, distance?, durationMs? })`: a finger swipe, e.g. to close a drawer or move a carousel; short and slow drags partway
 - `type({ sessionId, selector, text, delay?, clear?, timeout? })`: `selector` may be plain language or a `jev:` goal; the text itself always comes from you, typed after what the field holds unless `clear`
@@ -254,7 +255,7 @@ Find the JavaScript behind a slow or hung page:
 
 **Session settings** (throttling and init scripts are applied by the `listener` role ⚙ to every tab of the session, including ones opened later)
 - `configure_session({ sessionId, stealth?, humanize?, cpuThrottlingRate?, network?, addInitScripts?, removeInitScripts? })` → `{ stealth, humanize, cpuThrottlingRate, network, initScripts, addedInitScripts? }`: with only `sessionId` it reads every setting; otherwise it applies just the fields given and returns the result. A bad field changes nothing and the error names it
-  - `stealth`: `true` drops the CDP Runtime domain to pass bot gates, at the cost of console capture and main-world `evaluate`
+  - `stealth`: on by default, keeping the CDP Runtime domain off so bot detection doesn't see it; `false` captures console messages and uncaught errors, with the tell. `evaluate` runs in the main world either way
   - `cpuThrottlingRate`: CPU slowdown, 1 to 100
   - `network`: a DevTools preset (`slow3g`, `slow4g`, `fast4g`, `offline`, `off`) or `{ latencyMs, downloadKbps, uploadKbps }`; throttling is in place on every open tab when it returns
   - `addInitScripts: [{ source }]`: runs each `source` in the main world at the start of every page load, before the page's own scripts, from each tab's next navigation; their ids come back in `addedInitScripts`

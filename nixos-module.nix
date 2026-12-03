@@ -45,6 +45,10 @@ let
     # tell).
     "--screen-info={1920x1080 workAreaBottom=48}"
     "--window-size=1920,1032"
+    # Headless has no mouse, so (pointer: fine) and (hover: hover) are false,
+    # which no desktop browser says. Blink settings reach every frame,
+    # cross-site ones included, where a CDP override doesn't.
+    "--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2"
   ]
   ++ cfg.chrome.extraArgs;
 

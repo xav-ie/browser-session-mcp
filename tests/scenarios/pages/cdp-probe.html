@@ -1,0 +1,9 @@
+<!doctype html>
+<title>Console page</title>
+<!-- A page that logs on a timer and keeps app data in a global, for console
+     capture (which needs CDP's Runtime on) and main-world evaluate. -->
+<p>console</p>
+<script>
+  window.__appData = { plan: "pro", items: 3 };
+  setInterval(() => console.log("probe tick"), 200);
+</script>

@@ -12,7 +12,6 @@ use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::{
     browser::{Bounds, BrowserContextId, GetWindowForTargetParams, SetWindowBoundsParams},
     emulation::{SetDeviceMetricsOverrideParams, SetTouchEmulationEnabledParams},
-    network::SetUserAgentOverrideParams,
     page::GetLayoutMetricsParams,
     target::{
         CloseTargetParams, CreateBrowserContextParams, CreateTargetParams, GetTargetsParams,
@@ -40,6 +39,15 @@ pub struct SessionInfo {
     pub page_count: usize,
     #[serde(rename = "activeUrl")]
     pub active_url: Option<String>,
+    /// The name it was opened under, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// When it opened, and when a tool last used it (RFC 3339). Idle
+    /// sessions are closed by the reaper, unused since `lastUsedAt`.
+    #[serde(rename = "createdAt", skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(rename = "lastUsedAt", skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -95,6 +103,8 @@ pub struct SessionManager {
     /// Dialogs answered on each session's tabs since the last action read
     /// them, by session.
     dialogs: Arc<std::sync::Mutex<HashMap<String, Vec<String>>>>,
+    /// Files the sessions' pages download, as this connection hears of them.
+    downloads: Arc<crate::downloads::Downloads>,
 }
 
 impl SessionManager {
@@ -105,7 +115,24 @@ impl SessionManager {
             tabs: Arc::new(Mutex::new(TabRegistry::default())),
             guarded: Arc::new(Mutex::new(HashMap::new())),
             dialogs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            downloads: Arc::default(),
         }
+    }
+
+    pub fn downloads(&self) -> &crate::downloads::Downloads {
+        &self.downloads
+    }
+
+    /// The session's tabs' target ids, which are their main frames' ids: what
+    /// a download names as where it started.
+    pub async fn tab_ids(&self, session_id: &str) -> std::collections::HashSet<String> {
+        self.tabs
+            .lock()
+            .await
+            .order
+            .get(session_id)
+            .map(|ids| ids.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Reconcile our stable tab order for a session against Chrome's live page
@@ -180,11 +207,15 @@ impl SessionManager {
         self.page_targets().await.map(|_| ())
     }
 
+    /// Open a session. With `stealth`, its flag is written before its first
+    /// tab exists, so the listener never turns on Runtime there, not even for
+    /// the moment between the tab appearing and the flag.
     pub async fn open(
         &self,
         viewport: Option<Viewport>,
         use_mobile_ua: bool,
         custom_ua: Option<&str>,
+        stealth: bool,
     ) -> Result<SessionInfo> {
         let mut override_ = user_agent::resolve(&self.browser, use_mobile_ua).await?;
         if let Some(ua) = custom_ua {
@@ -219,6 +250,13 @@ impl SessionManager {
             .await
             .context("Target.createBrowserContext")?;
         let session_id = ctx_id.inner().to_string();
+
+        if stealth {
+            if let Err(err) = crate::takeover::set_stealth(&session_id, true).await {
+                self.cleanup_failed_open(&session_id, ctx_id).await;
+                return Err(err);
+            }
+        }
 
         self.state
             .set_user_agent_override(&session_id, &override_)
@@ -273,12 +311,16 @@ impl SessionManager {
             session_id,
             page_count: 1,
             active_url: Some("about:blank".to_string()),
+            name: None,
+            created_at: None,
+            last_used_at: None,
         })
     }
 
     async fn cleanup_failed_open(&self, session_id: &str, ctx_id: BrowserContextId) {
         let _ = self.browser.dispose_browser_context(ctx_id).await;
         self.state.forget(session_id).await;
+        let _ = crate::takeover::set_stealth(session_id, false).await;
     }
 
     /// The name a session was opened with, if any.
@@ -322,6 +364,8 @@ impl SessionManager {
             .await
             .context("Target.disposeBrowserContext")?;
         self.state.forget(session_id).await;
+        // Its stealth flag would otherwise outlive it, one file per session.
+        let _ = crate::takeover::set_stealth(session_id, false).await;
         {
             let mut reg = self.tabs.lock().await;
             reg.order.remove(session_id);
@@ -342,13 +386,33 @@ impl SessionManager {
         let mut out = Vec::new();
         for (session_id, pages) in by_ctx {
             let active_url = pages.last().map(|p| p.url.clone());
+            let rec = self.state.get(&session_id).await;
             out.push(SessionInfo {
-                session_id,
                 page_count: pages.len(),
                 active_url,
+                name: rec.as_ref().and_then(|r| r.name.clone()),
+                created_at: rec.as_ref().and_then(|r| r.created_at.clone()),
+                last_used_at: rec.map(|r| r.last_used_at).filter(|t| !t.is_empty()),
+                session_id,
             });
         }
         Ok(out)
+    }
+
+    /// Why a session isn't in Chrome, as far as this server can tell.
+    async fn gone(&self, session_id: &str) -> String {
+        let again = "list_browser_sessions shows the open ones; open_browser_session starts a new one, and one opened with the same `name` gets the login saved under it back";
+        if let Some(at) = crate::state::reaped_at(session_id).await {
+            return format!(
+                "Session {session_id} was closed at {at} by the idle reaper, which closes sessions no tool has used for a while (its MAX_IDLE_HOURS); its tabs are gone. {again}."
+            );
+        }
+        if self.state.get(session_id).await.is_some() {
+            return format!(
+                "Session {session_id} is gone from Chrome (Chrome restarted, or it was closed outside this server); its tabs and any login in it are lost. {again}."
+            );
+        }
+        format!("Session not found: {session_id}. It was closed, or the id is wrong. {again}.")
     }
 
     pub async fn context_id_for(&self, session_id: &str) -> Result<BrowserContextId> {
@@ -366,7 +430,7 @@ impl SessionManager {
             // Target.getBrowserContexts to be sure before erroring out.
             let contexts = self.list_context_ids().await?;
             if !contexts.iter().any(|c| c.inner() == session_id) {
-                bail!("Session not found: {session_id}. Call open_browser_session first.");
+                bail!("{}", self.gone(session_id).await);
             }
         }
         self.state.touch(session_id).await;
@@ -536,7 +600,13 @@ impl SessionManager {
         }
         self.prepare(session_id, &page).await?;
         if let Some(url) = url {
-            page.goto(url).await.context("Page.navigate")?;
+            crate::navigation::load(
+                &page,
+                crate::navigation::Target::Url(url),
+                crate::navigation::Until::Load,
+                std::time::Duration::from_secs(30),
+            )
+            .await?;
         }
         // A freshly opened tab becomes the active one (matches prior behavior).
         self.set_active(session_id, &page.target_id().inner().to_string())
@@ -584,12 +654,7 @@ impl SessionManager {
     }
 
     async fn apply_user_agent(&self, page: &Page, override_: &UaOverride) -> Result<()> {
-        let params: SetUserAgentOverrideParams = serde_json::from_value(serde_json::json!({
-            "userAgent": override_.user_agent,
-            "userAgentMetadata": override_.metadata,
-        }))
-        .context("constructing SetUserAgentOverrideParams from UA override")?;
-        page.execute(params)
+        page.execute(crate::user_agent::RawUaOverride::from(override_))
             .await
             .context("Network.setUserAgentOverride")?;
         Ok(())
@@ -605,6 +670,11 @@ impl SessionManager {
     /// process, answers to the page's own dialogs and no passkey prompts.
     async fn prepare(&self, session_id: &str, page: &Page) -> Result<()> {
         self.ensure_viewport(session_id, page).await?;
+        // Every call, not once: see crate::downloads on which connection
+        // hears a context's downloads.
+        if let Err(err) = self.downloads.ensure(&self.browser, session_id).await {
+            tracing::warn!(session_id, error = %err, "couldn't set where downloads go");
+        }
         let target = page.target_id().inner().to_string();
         let mut guarded = self.guarded.lock().await;
         if guarded.get(&target).is_some_and(|t| !t.is_finished()) {
