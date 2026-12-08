@@ -21,14 +21,14 @@
     "@astrojs/check": "^0.9.12",
     "@emnapi/runtime": "^1.11.3",
     "@eslint/js": "^10.0.1",
-    "astro": "^7.4.12",
+    "astro": "^7.4.13",
     "eslint": "^10.15.0",
     "eslint-plugin-astro": "^3.2.1",
     "globals": "^17.14.0",
     "prettier": "^3.10.1",
     "prettier-plugin-astro": "^1.1.2",
     "typescript": "~6.0.3",
-    "typescript-eslint": "^8.73.0"
+    "typescript-eslint": "^8.74.0"
   },
   "pnpm": {
     "overrides": {
