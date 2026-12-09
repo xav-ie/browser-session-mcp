@@ -5680,7 +5680,10 @@ struct Measured {
     rect: Rect,
     /// The viewport's size.
     view: (f64, f64),
-    /// In full view, and what is at its center is it.
+    /// In full view, within the window and every box around it that clips
+    /// (a scrolling list, a frame), and what is at its center is it. The
+    /// center alone can land on a box around it, as on the scrolling box
+    /// that hides a row below its fold, so that doesn't count as shown.
     shown: bool,
     /// Inside a scrolling box or a frame, which the page's wheel doesn't scroll.
     inner: bool,
@@ -5697,6 +5700,20 @@ async fn measure(page: &Page, selector: &str, reveal: Reveal) -> Result<Measured
     };
     let decl = format!(
         "function() {{ {deep} var sel = {sel}; var h = __bsDeep(sel); if (!h) return null; \
+         var cut = function(el, r) {{ var a = [r.left, r.top, r.right, r.bottom]; \
+           for (var n = el; n; ) {{ \
+             var p = n.parentElement || (n.getRootNode && n.getRootNode().host) || null; \
+             if (!p) {{ var fe = null; try {{ fe = n.ownerDocument.defaultView.frameElement; }} catch (e) {{}} if (!fe) return false; \
+               var fr = fe.getBoundingClientRect(), dx = fr.left + fe.clientLeft, dy = fr.top + fe.clientTop; \
+               a = [a[0] + dx, a[1] + dy, a[2] + dx, a[3] + dy]; n = fe; continue; }} \
+             n = p; var d = n.ownerDocument; if (n === d.documentElement || n === d.body) continue; \
+             var s = d.defaultView.getComputedStyle(n); if (s.display === 'contents') continue; \
+             var c = n.getBoundingClientRect(), x0 = c.left + n.clientLeft, y0 = c.top + n.clientTop; \
+             if (s.overflowX !== 'visible' && off(a[0], a[2], x0, n.clientWidth)) return true; \
+             if (s.overflowY !== 'visible' && off(a[1], a[3], y0, n.clientHeight)) return true; }} \
+           return false; }}; \
+         var off = function(lo, hi, from, size) {{ return hi - lo <= size + 1 ? lo < from - 1 || hi > from + size + 1 \
+           : (lo + hi) / 2 < from || (lo + hi) / 2 > from + size; }}; \
          var shown = function(h) {{ var el = h.el, r = el.getBoundingClientRect(); if (!r.width && !r.height) return false; \
            var w = el.ownerDocument.defaultView || window; \
            if (r.left < 0 || r.top < 0 || r.right > w.innerWidth || r.bottom > w.innerHeight) return false; \
@@ -5704,7 +5721,7 @@ async fn measure(page: &Page, selector: &str, reveal: Reveal) -> Result<Measured
            if (x < 0 || y < 0 || x + r.width > innerWidth || y + r.height > innerHeight) return false; \
            var root = el.getRootNode(); \
            var at = (root.elementFromPoint ? root : el.ownerDocument).elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); \
-           return !!at && (at === el || el.contains(at) || at.contains(el)); }}; \
+           return !!at && (at === el || el.contains(at) || at.contains(el)) && !cut(el, r); }}; \
          var mode = {mode:?}; \
          if (mode === 'center' || (mode === 'reveal' && !shown(h))) {{ \
            h.el.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}}); h = __bsDeep(sel); if (!h) return null; }} \
@@ -5994,12 +6011,15 @@ async fn hit_at(page: &Page, (x, y): (f64, f64), target: Option<&str>) -> Result
            else if (r.width < 1 || r.height < 1) why = 'has no size (collapsed or not laid out)'; \
            for (var a = target; !why && a && a.nodeType === 1; a = a.parentElement || (a.getRootNode().host || null)) \
              if (parseFloat(getComputedStyle(a).opacity) === 0) why = 'is invisible (opacity 0' + (a === target ? '' : ' on ' + __bsDesc(a)) + ')'; \
-           for (var c = target.parentElement; !why && c && c !== document.body; c = c.parentElement) {{ \
+           var host = function(n) {{ return n.parentElement || n.getRootNode().host || null; }}; \
+           for (var a = target, b = host(a); !why && b; a = b, b = host(b)) \
+             if (b.tagName === 'DETAILS' && !b.open && a.tagName !== 'SUMMARY') why = 'is inside ' + __bsDesc(b) + ', which is closed; open it first (click its summary)'; \
+           for (var c = host(target); !why && c && c !== document.body; c = host(c)) {{ \
              var s = getComputedStyle(c); \
-             if (s.overflowX === 'visible' && s.overflowY === 'visible') continue; \
+             if (s.display === 'contents' || (s.overflowX === 'visible' && s.overflowY === 'visible')) continue; \
              var cr = c.getBoundingClientRect(); \
              if (Math.min(r.bottom, cr.bottom) - Math.max(r.top, cr.top) < 1 || Math.min(r.right, cr.right) - Math.max(r.left, cr.left) < 1) \
-               why = 'is cut off by ' + __bsDesc(c) + ', which clips it (a collapsed section, or scrolled out of it); open or scroll that first'; }} \
+               why = 'is cut off by ' + __bsDesc(c) + ', which clips it where scrolling doesn\\'t reveal it (a folded or collapsed section); open or expand that first'; }} \
            if (!why) {{ var spots = [[.5, .2], [.5, .8], [.2, .5], [.8, .5], [.25, .25], [.75, .25], [.25, .75], [.75, .75]]; \
              for (var k = 0; k < spots.length && !alt; k++) {{ \
                var px = r.left + r.width * spots[k][0], py = r.top + r.height * spots[k][1]; \

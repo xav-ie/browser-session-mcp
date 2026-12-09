@@ -1,0 +1,99 @@
+<!doctype html>
+<!-- Targets below the fold of their own scrolling boxes, inside the window:
+     a person scrolls the box and clicks, and so should a click. Each logs
+     what it hit to window.__log. The last section holds targets no
+     scrolling can reveal, which a click must refuse. -->
+<meta charset="utf-8">
+<title>Scrollers</title>
+<style>
+  body { font: 15px sans-serif; margin: 20px; }
+  section { display: inline-block; vertical-align: top; margin: 0 16px 16px 0; }
+  .box { height: 150px; width: 220px; overflow: auto; border: 1px solid #999; }
+  .row { height: 30px; }
+  #outer { height: 160px; width: 240px; overflow: auto; border: 1px solid #999; }
+  #outer .pad { height: 200px; }
+  #inner { height: 100px; overflow: auto; border: 1px solid #ccc; }
+  #wide { width: 300px; overflow-x: auto; white-space: nowrap; border: 1px solid #999; }
+  #wide .card { display: inline-block; width: 110px; height: 40px; }
+  #sticky { position: relative; }
+  #sticky header { position: sticky; top: 0; height: 60px; background: #eee; z-index: 1; }
+  #folded { height: 0; overflow: hidden; }
+  #clipped { position: relative; height: 40px; width: 200px; overflow: clip; border: 1px solid #999; }
+  #clipped .row { position: absolute; left: 260px; top: 0; }
+</style>
+<script>window.__log = []; function hit(id) { (window.top.__log || window.__log).push(id); }</script>
+
+<!-- A plain scrolling box of 30 rows, Row 20 below its fold. -->
+<section><div id="vp" class="box"></div></section>
+<script>
+  document.getElementById("vp").innerHTML = Array.from({ length: 30 }, (_, i) =>
+    `<div role="button" class="row" onclick="hit('r${i + 1}')">Row ${i + 1}</div>`).join("");
+</script>
+
+<!-- A virtualized list: rows a little past the fold are rendered ahead
+     (overscan) but scrolled out of the box. -->
+<section><div id="list" class="box" style="position: relative"><div id="sp" style="height: 32000px; position: relative"></div></div></section>
+<script>
+  const list = document.getElementById("list"), sp = document.getElementById("sp"), rows = new Map();
+  function render() {
+    const f = Math.floor(list.scrollTop / 32), lo = Math.max(0, f - 2), hi = Math.min(1000, f + 9);
+    for (const [i, b] of rows) if (i < lo || i >= hi) { b.remove(); rows.delete(i); }
+    for (let i = lo; i < hi; i++) {
+      if (rows.has(i)) continue;
+      const b = document.createElement("div");
+      b.setAttribute("role", "button");
+      b.tabIndex = 0;
+      b.dataset.row = i + 1;
+      b.style.cssText = `position:absolute;top:${i * 32}px;height:30px;left:0;right:0`;
+      b.textContent = `Contact ${i + 1}`;
+      b.onclick = () => hit(`c${i + 1}`);
+      sp.appendChild(b);
+      rows.set(i, b);
+    }
+  }
+  list.addEventListener("scroll", render);
+  render();
+</script>
+
+<!-- A scrolling box inside another, the target below both folds. -->
+<section><div id="outer"><div class="pad">Outer top</div><div id="inner"><div style="height: 180px">Inner top</div><button id="deep" onclick="hit('deep')">Deep</button><div style="height: 120px"></div></div><div class="pad"></div></div></section>
+
+<!-- A scrolling box in a web component's shadow root. -->
+<section><shadow-list id="host"></shadow-list></section>
+<script>
+  customElements.define("shadow-list", class extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" }).innerHTML =
+        `<style>.box{height:150px;width:220px;overflow:auto;border:1px solid #999}.row{height:30px}</style><div class="box">${
+          Array.from({ length: 20 }, (_, i) => `<div role="button" class="row" id="s${i + 1}" onclick="hit('s${i + 1}')">Item ${i + 1}</div>`).join("")}</div>`;
+    }
+  });
+</script>
+
+<!-- A row of cards that scrolls sideways, Card 12 past its right edge. -->
+<section><div id="wide"></div></section>
+<script>
+  document.getElementById("wide").innerHTML = Array.from({ length: 15 }, (_, i) =>
+    `<button class="card" id="k${i + 1}" onclick="hit('k${i + 1}')">Card ${i + 1}</button>`).join("");
+</script>
+
+<!-- A box with a sticky header; scrolled so the target sits under it. -->
+<section><div id="sticky" class="box" style="height: 200px"><header>Header</header>
+  <div style="height: 300px"></div><button id="under" class="row" onclick="hit('under')">Under the header</button><div style="height: 300px"></div></div></section>
+<script>
+  const st = document.getElementById("sticky"), under = document.getElementById("under");
+  st.scrollTop = under.offsetTop - 15;
+</script>
+
+<!-- A scrolling box in a same-origin frame. -->
+<section><iframe id="frame" style="width: 240px; height: 170px" srcdoc='<!doctype html><style>body{margin:0;font:15px sans-serif}.box{height:150px;overflow:auto}.row{height:30px}</style><div class="box">
+  <div style="height: 400px">Frame top</div><button id="framed" class="row" onclick="hit(&apos;framed&apos;)">Framed</button><div style="height: 200px"></div></div><script>function hit(id){window.top.__log.push(id)}</script>'></iframe></section>
+
+<!-- No scrolling reveals these: a folded section, a box that clips without
+     scrolling, and a closed details element. -->
+<section>
+  <div id="folded"><button id="folded-btn" onclick="hit('folded')">Folded</button></div>
+  <div id="clipped"><button id="clipped-btn" class="row" onclick="hit('clipped')">Clipped</button></div>
+  <details id="closed"><summary>More</summary><button id="closed-btn" onclick="hit('closed')">Inside</button></details>
+</section>
