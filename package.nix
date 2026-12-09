@@ -59,7 +59,7 @@ let
       (fetchPnpm10Deps {
         inherit (finalAttrs) pname version src;
         fetcherVersion = 3;
-        hash = "sha256-BBlZPgXPeNO3XAlZnVmoW/JM50SR0bYfxbKUloRvkkg=";
+        hash = "sha256-iiA62PNRkRII33nHo9XiChpVHgapWuHwfGMssJyfuTE=";
       }).overrideAttrs
         (o: {
           env = (o.env or { }) // {
