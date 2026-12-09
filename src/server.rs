@@ -7152,7 +7152,7 @@ fn tool_defs() -> Vec<Tool> {
         ),
         tool(
             "close_browser_session",
-            "Close a browser session for good: closes all its tabs, discards its cookies and storage, and deletes its console and network logs and saved .cpuprofile files. Call it when the task is done so the session doesn't sit open until the reaper closes it, but leave a session open while its login may be needed again soon. Use close_tab instead to close one tab and keep the session. A session opened with a `name` saves its login under the name first; otherwise save_browser_state first if the login should outlive the session. It works mid-takeover too: a takeover link still out on the session ends, and its page closes. Idempotent: closing an unknown or already-closed session succeeds, so it is safe in cleanup code. Returns a confirmation.",
+            "Close a browser session for good: closes all its tabs, discards its cookies and storage, and deletes its console and network logs and saved .cpuprofile files. Call it when the task is done with an unnamed session, so it doesn't hold Chrome threads and memory until the reaper closes it; leave a named session open while its login may be needed again soon. Use close_tab instead to close one tab and keep the session. A session opened with a `name` saves its login under the name first; otherwise save_browser_state first if the login should outlive the session. While a person has the session's takeover page open it fails; once they finish, a takeover link still out on the session ends. Idempotent: closing an unknown or already-closed session succeeds, so it is safe in cleanup code. Returns a confirmation.",
             object_schema(
                 &[(
                     "sessionId",
