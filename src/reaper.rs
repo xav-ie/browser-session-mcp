@@ -8,13 +8,20 @@
 //! on a dedicated automation Chrome with no human browsing it, so it is off by
 //! default. Prunes the state file afterwards.
 //!
+//! Before sweeping it checks that Chrome can still open a session, and exits
+//! [`CHROME_HUNG`] (3) without sweeping when it can't, so a supervisor can
+//! restart a Chrome that hung instead of exiting.
+//!
 //! Usage: invoked from a NixOS systemd timer.
 //!
 //! Environment:
-//!   BROWSER_URL       (default: http://127.0.0.1:9222)
-//!   STATE_DIR         (required; reads sessions/, prunes logs/)
-//!   MAX_IDLE_HOURS    (default: 24)
-//!   REAP_ORPHAN_TABS  (default: off; "1"/"true" closes default-context tabs)
+//!   BROWSER_URL          (default: http://127.0.0.1:9222)
+//!   STATE_DIR            (required; reads sessions/, prunes logs/)
+//!   MAX_IDLE_HOURS       (default: 24)
+//!   REAP_ORPHAN_TABS     (default: off; "1"/"true" closes default-context tabs)
+//!   HEALTH_TIMEOUT_SECS  (default: 20; the check's deadline, connecting included)
+//!
+//! Exit codes: 0 swept, 3 Chrome hung, 1 any other failure.
 
 use anyhow::{Context, Result, anyhow};
 use chromiumoxide::cdp::browser_protocol::{
@@ -65,7 +72,43 @@ pub async fn run() -> Result<()> {
         stale.len()
     );
 
-    let (browser, _handler) = chrome::connect(&browser_url).await?;
+    let health_secs: f64 = match std::env::var("HEALTH_TIMEOUT_SECS") {
+        Ok(s) => s
+            .parse()
+            .map_err(|_| anyhow!("invalid HEALTH_TIMEOUT_SECS: {s}"))?,
+        Err(_) => 20.0,
+    };
+    if !health_secs.is_finite() || health_secs <= 0.0 {
+        return Err(anyhow!("invalid HEALTH_TIMEOUT_SECS: {health_secs}"));
+    }
+    // Chrome out of threads or memory can hang without exiting: its DevTools
+    // endpoint may answer, but a new context or tab never comes. Check that
+    // before sweeping, so a supervisor can restart it on CHROME_HUNG. The
+    // deadline covers connecting too, which a fully stuck Chrome never
+    // finishes; a refused connection is a plain failure (Chrome is down, and
+    // its own unit restarts it).
+    let checked = tokio::time::timeout(std::time::Duration::from_secs_f64(health_secs), async {
+        let (browser, handler) = chrome::connect(&browser_url).await?;
+        let probe = probe_chrome(&browser).await;
+        anyhow::Ok((browser, handler, probe))
+    })
+    .await;
+    fn hung(browser_url: &str, why: String) -> ! {
+        eprintln!(
+            "Chrome is not responding at {browser_url} ({why}); it likely ran out of \
+             threads or memory and needs a restart. Skipped the sweep."
+        );
+        std::process::exit(CHROME_HUNG);
+    }
+    let (browser, _handler) = match checked {
+        Ok(Ok((browser, handler, Ok(())))) => (browser, handler),
+        Ok(Ok((_, _, Err(err)))) => hung(&browser_url, format!("{err:#}")),
+        Ok(Err(err)) => return Err(err),
+        Err(_) => hung(
+            &browser_url,
+            format!("opening and closing a test session took over {health_secs}s"),
+        ),
+    };
     let existing = browser
         .execute(GetBrowserContextsParams::default())
         .await
@@ -163,6 +206,42 @@ pub async fn run() -> Result<()> {
         sessions.len()
     );
     Ok(())
+}
+
+/// What the reaper exits with when Chrome fails its probe, apart from 1 for
+/// its other failures (Chrome unreachable, bad settings), so a supervisor
+/// restarts Chrome only on a hang.
+pub const CHROME_HUNG: i32 = 3;
+
+/// Do what opening a session does (a throwaway context with an about:blank
+/// tab), then undo it.
+async fn probe_chrome(browser: &chromiumoxide::Browser) -> Result<()> {
+    use chromiumoxide::cdp::browser_protocol::target::{
+        CreateBrowserContextParams, CreateTargetParams,
+    };
+    let ctx = browser
+        .execute(CreateBrowserContextParams::default())
+        .await
+        .context("Target.createBrowserContext")?
+        .result
+        .browser_context_id;
+    let created = browser
+        .execute(
+            CreateTargetParams::builder()
+                .url("about:blank")
+                .browser_context_id(ctx.clone())
+                .build()
+                .map_err(|e| anyhow!("CreateTargetParams: {e}"))?,
+        )
+        .await
+        .context("Target.createTarget");
+    // Disposing the context closes its tab too.
+    let disposed = browser
+        .dispose_browser_context(ctx)
+        .await
+        .context("Target.disposeBrowserContext");
+    created?;
+    disposed.map(|_| ())
 }
 
 /// Save a session's cookies under `name`, as `save_browser_state` does.

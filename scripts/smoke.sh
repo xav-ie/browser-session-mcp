@@ -98,6 +98,29 @@ if ! curl -fs "http://127.0.0.1:$PORT/json/version" >/dev/null 2>&1; then
   exit 1
 fi
 
+# ---- reaper health check ------------------------------------------------------
+# The reaper checks Chrome before sweeping: a healthy one passes (exit 0), a
+# refused connection is a plain failure (1), and an endpoint that accepts but
+# never answers counts as hung (3), so a supervisor restarts only on a hang.
+
+echo "+ reaper health check"
+"$MCP_BIN" reaper >/dev/null
+reaper_status() {
+  local rc=0
+  BROWSER_URL=$1 HEALTH_TIMEOUT_SECS=2 "$MCP_BIN" reaper >/dev/null 2>&1 || rc=$?
+  echo "$rc"
+}
+rc=$(reaper_status "http://127.0.0.1:1")
+[[ $rc == 1 ]] || { echo "reaper with no Chrome exited $rc, want 1" >&2; exit 1; }
+exec {SILENT}< <(python3 -c '
+import socket, sys, time
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen()
+print(s.getsockname()[1], flush=True); time.sleep(30)')
+read -r -u "$SILENT" SILENT_PORT
+rc=$(reaper_status "http://127.0.0.1:$SILENT_PORT")
+exec {SILENT}<&-
+[[ $rc == 3 ]] || { echo "reaper against a silent Chrome exited $rc, want 3" >&2; exit 1; }
+
 # ---- stub Jev API ----------------------------------------------------------
 # A tiny /v1/systemone that "picks" the element matching the goal, so every
 # jev path runs end-to-end without a real TypeSafe key: explicit `jev:`

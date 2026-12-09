@@ -16,6 +16,9 @@ use crate::state::StateStore;
 /// caller can retry, instead of hanging the tool call forever.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The error when [`CONNECT_TIMEOUT`] runs out; the server matches on it.
+pub const CONNECT_TIMED_OUT: &str = "timed out connecting to Chrome";
+
 /// Cap the liveness probe on a cached connection. Short, since it's a single
 /// cheap CDP round trip — anything slower than this means the socket is wedged.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -118,7 +121,7 @@ impl ChromeContext {
         *guard = None;
         let (browser, handler) = timeout(CONNECT_TIMEOUT, chrome::connect(&self.browser_url))
             .await
-            .context("timed out connecting to Chrome")??;
+            .context(CONNECT_TIMED_OUT)??;
         let sm = Arc::new(SessionManager::new(browser, self.state.clone()));
         *guard = Some(Arc::new(Connected {
             sessions: sm.clone(),

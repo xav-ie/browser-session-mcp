@@ -229,6 +229,8 @@
                         "--ozone-platform=headless"
                         "--disable-gpu"
                       ];
+                      reaper.restartChromeOnHang = true;
+                      reaper.healthTimeoutSecs = 5;
                     };
 
                     # smoke.sh's harness: coproc/bash, JSON extraction, /json probe.
@@ -271,6 +273,19 @@
                   # assert it exits cleanly against the live Chrome.
                   machine.succeed("systemctl start browser-session-reaper.service")
                   machine.succeed("systemctl is-active --quiet chrome-headless.service")
+
+                  # That sweep left Chrome alone; a Chrome that stops answering
+                  # (SIGSTOP stands in for a hang) makes the reaper exit 3, and
+                  # restartChromeOnHang restarts it.
+                  pid = machine.succeed("systemctl show -P MainPID chrome-headless.service").strip()
+                  machine.succeed(f"kill -STOP {pid}")
+                  machine.fail("systemctl start browser-session-reaper.service")
+                  machine.succeed("test \"$(systemctl show -P ExecMainStatus browser-session-reaper.service)\" = 3")
+                  machine.wait_until_succeeds(
+                      f"test \"$(systemctl show -P MainPID chrome-headless.service)\" != {pid}"
+                  )
+                  machine.wait_for_open_port(9222)
+                  machine.succeed("systemctl start browser-session-reaper.service")
 
                   # --- protocol and scenarios, side by side ---
                   # smoke.sh drives the full MCP tool surface; the scenarios replay

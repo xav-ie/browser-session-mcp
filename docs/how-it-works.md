@@ -61,6 +61,12 @@ first argument:
   to no tracked session, then prunes the state file and stale logs. A named
   session's login is saved under its name first, and each closed session is
   noted in `$STATE_DIR/reaped.log`, so a later call on it says it was reaped.
+  Each sweep first checks that Chrome can still open a session (a throwaway
+  context and tab); when it can't, the reaper skips the sweep and exits 3, so
+  a supervisor can restart a Chrome that hung instead of exiting (the NixOS
+  module's `reaper.restartChromeOnHang`). When a browser wide command times
+  out, tool errors likewise say Chrome is stuck and needs a restart, not a
+  retry.
 - **`browser-session takeover`** — tiny HTTP daemon serving the human-takeover
   UI (a static [Astro app](../frontend)). It never touches Chrome; the page's JS
   talks CDP straight to the browser. See [Human takeover](workflows.md#human-takeover).
