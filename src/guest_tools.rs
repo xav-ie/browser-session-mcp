@@ -190,6 +190,7 @@ async fn find(relay: &mut Relay, sel: &str, timeout_ms: u64) -> Result<(Value, S
             "plain-language (`jev:`) selectors are not available for guest sessions: use CSS or a snapshot line like `button \"Install\"`"
         );
     }
+    crate::server::check_selector_for(sel, false)?;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     loop {
         // Node ids last until the next navigation, so ask for the root each time.
@@ -233,7 +234,9 @@ async fn find(relay: &mut Relay, sel: &str, timeout_ms: u64) -> Result<(Value, S
             return Ok((node, sel.to_string()));
         }
         if tokio::time::Instant::now() >= deadline {
-            bail!("`{sel}` matched nothing within {timeout_ms}ms");
+            bail!(
+                "`{sel}` matched nothing within {timeout_ms}ms; check it against take_snapshot (a snapshot line such as `button \"Install\"` works as a selector), or pass a longer `timeout`"
+            );
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }

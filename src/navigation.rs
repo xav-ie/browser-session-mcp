@@ -64,7 +64,10 @@ pub async fn load(page: &Page, target: Target<'_>, until: Until, cap: Duration) 
                 .await
                 .map_err(|e| {
                     if e.to_string().ends_with("timed out") {
-                        anyhow!("{url} didn't answer within {}ms", cap.as_millis())
+                        anyhow!(
+                            "{url} didn't answer within {}ms; the site may be down or slow, so check the URL or pass a longer `timeout`",
+                            cap.as_millis()
+                        )
                     } else {
                         e
                     }
@@ -74,7 +77,7 @@ pub async fn load(page: &Page, target: Target<'_>, until: Until, cap: Duration) 
                 .and_then(Value::as_str)
                 .filter(|e| !e.is_empty())
             {
-                bail!("Page.navigate: {err}");
+                bail!("{}", net_error(url, err));
             }
             let frame = r
                 .get("frameId")
@@ -127,6 +130,58 @@ pub async fn load(page: &Page, target: Target<'_>, until: Until, cap: Duration) 
             _ => {}
         }
     }
+}
+
+/// Chrome's error for a load that failed (`net::ERR_...`), said plainly with
+/// what to do about it. The code stays in, for callers that look for it.
+pub fn net_error(url: &str, err: &str) -> String {
+    let code = err.trim_start_matches("net::");
+    let why = match code {
+        "ERR_NAME_NOT_RESOLVED" => {
+            "its host name doesn't exist (a typo, or a name only another network knows); check the URL"
+        }
+        "ERR_CONNECTION_REFUSED" => {
+            "nothing accepts connections there (a server that isn't running, or the wrong port); \
+             start it or fix the URL"
+        }
+        "ERR_CONNECTION_TIMED_OUT" | "ERR_TIMED_OUT" => {
+            "the host didn't answer (it is down, or a firewall drops the connection); check the URL \
+             or try again later"
+        }
+        "ERR_CONNECTION_RESET" | "ERR_CONNECTION_CLOSED" | "ERR_EMPTY_RESPONSE" => {
+            "the server dropped the connection; try again, and if it keeps happening the site may \
+             refuse automated browsers"
+        }
+        "ERR_ADDRESS_UNREACHABLE" | "ERR_NETWORK_ACCESS_DENIED" => {
+            "Chrome's machine can't reach that address (a private network address, or one a \
+             firewall blocks)"
+        }
+        "ERR_INTERNET_DISCONNECTED" => {
+            "Chrome has no network; if configure_session set `network` to offline, set it back"
+        }
+        "ERR_TOO_MANY_REDIRECTS" => {
+            "the site redirects in a loop, often over a login cookie; clear the session's cookies \
+             or sign in first"
+        }
+        "ERR_UNSAFE_PORT" => {
+            "Chrome never loads that port, which other protocols use; serve the page on another port"
+        }
+        "ERR_BLOCKED_BY_CLIENT" => {
+            "something in Chrome blocked the request (an extension or policy)"
+        }
+        "ERR_BLOCKED_BY_RESPONSE" => {
+            "the site refuses to be shown this way (its headers forbid it); open its own URL instead"
+        }
+        "ERR_INVALID_URL" | "ERR_UNKNOWN_URL_SCHEME" | "ERR_DISALLOWED_URL_SCHEME" => {
+            "it isn't a URL Chrome can load; pass a full one such as https://example.com/"
+        }
+        c if c.starts_with("ERR_CERT_") || c.starts_with("ERR_SSL_") => {
+            "its HTTPS certificate isn't trusted (expired, self signed, or for another name), so \
+             Chrome won't load it"
+        }
+        _ => "Chrome couldn't load it",
+    };
+    format!("{url} didn't load ({err}): {why}")
 }
 
 /// What the page is, read after a load: its title, the HTTP status of its
@@ -210,6 +265,21 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn net_errors_say_what_to_do() {
+        let e = net_error("http://localhost:9/", "net::ERR_CONNECTION_REFUSED");
+        assert!(
+            e.contains("ERR_CONNECTION_REFUSED") && e.contains("isn't running"),
+            "{e}"
+        );
+        let e = net_error("https://x.invalid/", "net::ERR_NAME_NOT_RESOLVED");
+        assert!(e.contains("check the URL"), "{e}");
+        let e = net_error("https://x.test/", "net::ERR_CERT_DATE_INVALID");
+        assert!(e.contains("certificate"), "{e}");
+        let e = net_error("https://x.test/", "net::ERR_SOMETHING_NEW");
+        assert!(e.contains("(net::ERR_SOMETHING_NEW)"), "{e}");
+    }
 
     #[test]
     fn report_reads_the_answer() {
