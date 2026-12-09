@@ -230,6 +230,25 @@ in
           never closed by this sweep.
         '';
       };
+      healthTimeoutSecs = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 20;
+        description = ''
+          Seconds Chrome gets, at the start of each sweep, to open and close a
+          test session. When it fails or runs over, the reaper skips the sweep
+          and exits 3.
+        '';
+      };
+      restartChromeOnHang = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Restart the Chrome this module runs when the reaper exits 3 (Chrome
+          hung). Chrome out of threads or memory can hang instead of exiting,
+          which `Restart=on-failure` misses. A sweep is cheap (about 250 ms),
+          so a shorter `interval` (e.g. `5min`) recovers from a hang sooner.
+        '';
+      };
     };
 
     takeover = {
@@ -336,6 +355,7 @@ in
             BROWSER_URL = cfg.browserUrl;
             STATE_DIR = cfg.stateDir;
             MAX_IDLE_HOURS = toString cfg.reaper.maxIdleHours;
+            HEALTH_TIMEOUT_SECS = toString cfg.reaper.healthTimeoutSecs;
           }
           // lib.optionalAttrs cfg.reaper.closeOrphanTabs {
             REAP_ORPHAN_TABS = "1";
@@ -347,6 +367,16 @@ in
             Group = cfg.group;
             StandardOutput = "journal";
             StandardError = "journal";
+          }
+          // lib.optionalAttrs (cfg.reaper.restartChromeOnHang && cfg.chrome.enable) {
+            # Only exit 3 means Chrome hung; other failures leave it alone.
+            # "+" runs this as root, which restarting a system unit needs.
+            ExecStopPost = "+${pkgs.writeShellScript "browser-session-restart-hung-chrome" ''
+              if [ "$EXIT_STATUS" = 3 ]; then
+                echo "Chrome hung; restarting chrome-headless.service"
+                ${pkgs.systemd}/bin/systemctl restart --no-block chrome-headless.service
+              fi
+            ''}";
           };
         };
 

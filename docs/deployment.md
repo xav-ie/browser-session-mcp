@@ -81,7 +81,12 @@ not manage it — point it at the same `stateDir` and `browserUrl`.)
 
 `package` defaults to this flake's build for the host's system. Key options:
 `stateDir`, `browserUrl`, `chrome.{enable,port,dataDir,extraArgs,environment}`,
-`listener.enable`, `reaper.{interval,maxIdleHours}`, `takeover.{address,port}`.
+`listener.enable`,
+`reaper.{interval,maxIdleHours,healthTimeoutSecs,restartChromeOnHang}`,
+`takeover.{address,port}`. `reaper.restartChromeOnHang` (off by default)
+restarts the module's Chrome when the reaper exits 3, which catches a Chrome
+that hangs instead of exiting. A sweep takes about 250 ms, so a shorter
+`reaper.interval` (e.g. `5min`) recovers from a hang sooner.
 Reverse-proxy/TLS routing to the takeover daemon is left to you.
 
 To run the processes yourself (e.g. Chrome and the daemons in containers), set
@@ -130,7 +135,12 @@ ordered `After=` Chrome.
 `MAX_IDLE_HOURS` (default 24), `REAP_ORPHAN_TABS` (default off; set to `1` to
 also close every tab in Chrome's default context, i.e. tabs opened outside the
 MCP. Only do this on a dedicated automation Chrome, never one a human browses).
-Run on a timer (e.g. every 30min).
+Run on a timer (e.g. every 30min). Before sweeping it opens a throwaway
+context with an `about:blank` tab and closes it, as opening a session does,
+within `HEALTH_TIMEOUT_SECS` (default 20, connecting included). Chrome out of
+threads or memory can hang with its process still up, so the exit status tells
+a supervisor what to do: 0 swept, 3 Chrome hung (sweep skipped; restart
+Chrome), 1 anything else (Chrome refused the connection, a bad setting).
 
 `browser-session takeover` — `TAKEOVER_BIND` (default `127.0.0.1:9223`),
 `STATE_DIR`, `BROWSER_URL` (default `http://127.0.0.1:9222`; the Chrome it

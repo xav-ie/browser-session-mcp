@@ -153,7 +153,11 @@ impl ServerHandler for BrowserSessionServer {
                 if is_transport_error(&err) {
                     self.ctx.suspect().await;
                 }
-                Ok(CallToolResult::error(vec![ContentBlock::text(format!("{err:#}"))]).into())
+                let mut text = format!("{err:#}");
+                if is_chrome_stuck(&err) {
+                    text.push_str(CHROME_STUCK);
+                }
+                Ok(CallToolResult::error(vec![ContentBlock::text(text)]).into())
             }
         }
     }
@@ -3291,6 +3295,30 @@ fn is_transport_error(err: &anyhow::Error) -> bool {
             )
         )
     })
+}
+
+/// Appended when Chrome itself, not one page, stopped answering.
+const CHROME_STUCK: &str = ". Chrome itself isn't responding, most likely out of threads or \
+memory, so retrying won't help. Chrome needs a restart (the NixOS module's watchdog does that \
+when enabled); tell the user.";
+
+/// Whether a browser wide command (Target.*, Browser.*) or the connection
+/// itself timed out. A hung page times out only its own commands, so those
+/// don't count; this means Chrome can't do its own work, like opening a
+/// context or a tab, which is how running out of threads shows.
+fn is_chrome_stuck(err: &anyhow::Error) -> bool {
+    use chromiumoxide::error::CdpError;
+    let timed_out = err
+        .chain()
+        .any(|e| matches!(e.downcast_ref::<CdpError>(), Some(CdpError::Timeout)));
+    let browser_wide = err.chain().any(|e| {
+        let m = e.to_string();
+        m.starts_with("Target.") || m.starts_with("Browser.")
+    });
+    let connect = err
+        .chain()
+        .any(|e| e.to_string() == crate::chrome_ctx::CONNECT_TIMED_OUT);
+    (timed_out && browser_wide) || connect
 }
 
 fn required_str<'a>(args: &'a JsonObject, field: &str) -> Result<&'a str> {
@@ -8281,6 +8309,20 @@ mod tests {
         let rejected = anyhow::Error::from(CdpError::msg("Cannot find context"));
         assert!(is_protocol_error(&rejected));
         assert!(!is_transport_error(&rejected));
+    }
+
+    #[test]
+    fn chrome_stuck_needs_a_browser_wide_timeout() {
+        use chromiumoxide::error::CdpError;
+        let stuck = anyhow::Error::from(CdpError::Timeout).context("Target.createTarget");
+        assert!(is_chrome_stuck(&stuck));
+        // A hung page times out only its own commands.
+        let page = anyhow::Error::from(CdpError::Timeout).context("Page.getLayoutMetrics");
+        assert!(!is_chrome_stuck(&page));
+        let dropped = anyhow::Error::from(CdpError::NoResponse).context("Target.createTarget");
+        assert!(!is_chrome_stuck(&dropped));
+        let connect = anyhow!("deadline has elapsed").context(crate::chrome_ctx::CONNECT_TIMED_OUT);
+        assert!(is_chrome_stuck(&connect));
     }
 
     #[test]
