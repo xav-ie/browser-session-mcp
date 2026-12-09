@@ -4,11 +4,12 @@ updates:
   # The cooldown waits 14 days after a release before proposing it, so a
   # compromised release that gets yanked within days never lands here. Minor
   # and patch updates come grouped; each major version comes on its own, since
-  # those can need code changes.
+  # those can need code changes. Monthly keeps it to a few PRs a month;
+  # security updates still come as soon as an advisory is published.
   - package-ecosystem: github-actions
     directories: ["/", "/.github/actions/*"]
     schedule:
-      interval: weekly
+      interval: monthly
     cooldown:
       default-days: 14
     open-pull-requests-limit: 5
@@ -20,7 +21,7 @@ updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
     cooldown:
       default-days: 14
     open-pull-requests-limit: 5
@@ -33,7 +34,7 @@ updates:
   - package-ecosystem: npm
     directory: /frontend
     schedule:
-      interval: weekly
+      interval: monthly
     cooldown:
       default-days: 14
     open-pull-requests-limit: 5
