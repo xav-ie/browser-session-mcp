@@ -848,6 +848,79 @@ pub async fn resolve_fallback(page: &Page, goal: &str, by_group: bool) -> Result
     resolve_with_floor(page, goal, floor, by_group).await
 }
 
+/// The page offered no interactive elements to pick from: it may not have
+/// rendered yet, so a caller with time left can ask again.
+#[derive(Debug)]
+pub struct EmptyPage;
+
+impl std::fmt::Display for EmptyPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "no interactive elements found on the page — navigate or wait_for content first",
+        )
+    }
+}
+
+impl std::error::Error for EmptyPage {}
+
+/// Confidence a fallback pick needs when its label is a near miss of the
+/// words: it holds all of them and more ("Archive all" for "Archive"), or
+/// the words hold all of it and more ("Delete" for "Delete Row").
+const NEAR_MISS_MIN_CONFIDENCE: f64 = 0.95;
+
+/// Confidence a fallback pick needs when its label says the click can't be
+/// undone ([`looks_irreversible`]), above the usual fallback floor.
+const IRREVERSIBLE_MIN_CONFIDENCE: f64 = 0.9;
+
+/// Words that make plain words a description ("the Log in button") rather
+/// than a control's name.
+const DESCRIBING: &[&str] = &[
+    "the", "a", "an", "this", "that", "my", "your", "button", "btn", "link", "field", "input",
+    "box", "textbox", "checkbox", "icon", "tab", "option", "dropdown", "toggle", "switch", "radio",
+];
+
+/// Why a fallback pick for plain `words` must not be used, or `None` to use
+/// it. Words that read as a name (no "the ... button") matched no control's
+/// name exactly, as that is tried first, so a pick whose label is a near
+/// miss of them is likely another control: refused below
+/// [`NEAR_MISS_MIN_CONFIDENCE`], and always when either reads as a click
+/// that can't be undone. Any other irreversible pick needs
+/// [`IRREVERSIBLE_MIN_CONFIDENCE`].
+pub fn fallback_refusal(words: &str, desc: &str, confidence: f64) -> Option<String> {
+    let tokens = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let within = |small: &[String], big: &[String]| {
+        small.len() < big.len() && big.windows(small.len()).any(|w| w == small)
+    };
+    let label = desc.split('"').nth(1).unwrap_or_default();
+    let (w, l) = (tokens(words), tokens(label));
+    let named = !w.iter().any(|t| DESCRIBING.contains(&t.as_str()));
+    let near = named && !w.is_empty() && !l.is_empty() && (within(&w, &l) || within(&l, &w));
+    let irreversible = looks_irreversible(desc) || looks_irreversible(&format!("\"{words}\""));
+    let why = if near && irreversible {
+        "its label isn't what the words say, and the click may not be undoable"
+    } else if near && confidence < NEAR_MISS_MIN_CONFIDENCE {
+        "its label isn't what the words say"
+    } else if !near && irreversible && confidence < IRREVERSIBLE_MIN_CONFIDENCE {
+        "the click may not be undoable, and Jev isn't sure enough"
+    } else {
+        return None;
+    };
+    let mut msg = format!(
+        "Jev's pick for \"{words}\" was {desc} (confidence {confidence:.2}), not used: {why}"
+    );
+    if !label.is_empty() {
+        msg.push_str(&format!(
+            ". If it is the one, pass its name as take_snapshot shows it: \"{label}\""
+        ));
+    }
+    Some(msg)
+}
+
 /// Run the DOM extraction with a few retries. Right after an executed
 /// action the page may be mid-navigation — the previous document tearing
 /// down, or the next one not yet interactive — and the injected call can
@@ -1021,7 +1094,7 @@ async fn resolve_with_floor(
     let cfg = config()?;
     let page_info = extract_with_retry(page, false).await?;
     if page_info.elements.is_empty() {
-        bail!("no interactive elements found on the page — navigate or wait_for content first");
+        return Err(EmptyPage.into());
     }
     let checked = page_info.elements.len();
     let started = Instant::now();
@@ -2278,7 +2351,7 @@ const NONE_FITS: &str = "None of these elements does what the agent wants (one t
 pub fn looks_irreversible(desc: &str) -> bool {
     static WORDS: Lazy<regex::Regex> = Lazy::new(|| {
         regex::Regex::new(
-            r"(?i)\b(submit|send|pay|purchase|buy|checkout|check out|place (my |your )?order|order now|confirm|publish|post|delete|trash|remove|cancel (my |your )?(order|subscription|account)|unsubscribe|sign up|register|create (an |my )?account|apply|book|reserve|donate|transfer|withdraw)\b",
+            r"(?i)\b(submit|send|pay|purchase|buy|checkout|check out|place (my |your )?order|order now|confirm|publish|post|delete|trash|remove|archive|cancel (my |your )?(order|subscription|account)|unsubscribe|sign up|register|create (an |my )?account|apply|book|reserve|donate|transfer|withdraw)\b",
         )
         .expect("irreversible words")
     });
@@ -2507,6 +2580,7 @@ mod tests {
             r#"button "Place order""#,
             r#"input type=submit "Send message""#,
             r#"button "Delete account""#,
+            r#"button "Archive all""#,
             r#"a "Sign up""#,
             r#"button (icon "trash")"#,
         ] {
@@ -2520,6 +2594,36 @@ mod tests {
         ] {
             assert!(!looks_irreversible(desc), "{desc}");
         }
+    }
+
+    #[test]
+    fn near_miss_fallback_picks_are_refused() {
+        // A superset of the words on a control that can't be undone: always.
+        assert!(fallback_refusal("Archive", r#"button "Archive all""#, 0.99).is_some());
+        assert!(fallback_refusal("Delete", r#"button "Delete account""#, 0.99).is_some());
+        // The words hold the label and more.
+        assert!(fallback_refusal("Delete Row", r#"button "Delete""#, 0.99).is_some());
+        // A benign near miss needs a very sure Jev.
+        assert!(fallback_refusal("Next", r#"button "Next step""#, 0.9).is_some());
+        assert!(fallback_refusal("Next", r#"button "Next step""#, 0.97).is_none());
+        // A description, not a name: Jev's usual floor applies.
+        assert!(fallback_refusal("the login button", r#"button "Sign in""#, 0.86).is_none());
+        assert!(fallback_refusal("the Log in button", r#"button #b "Log in""#, 0.91).is_none());
+        assert!(fallback_refusal("the Email field", r#"input #e "Email address""#, 0.91).is_none());
+        assert!(fallback_refusal("the delete button", r#"button "Delete""#, 1.0).is_none());
+        assert!(
+            fallback_refusal(
+                "the newsletter checkbox",
+                r#"input type=checkbox "Email me deals""#,
+                0.86
+            )
+            .is_none()
+        );
+        // An irreversible pick the words describe needs more than the floor.
+        assert!(fallback_refusal("the pay button", r#"button "Pay $18""#, 0.87).is_some());
+        assert!(fallback_refusal("the pay button", r#"button "Pay $18""#, 0.93).is_none());
+        let why = fallback_refusal("Archive", r#"button "Archive all""#, 0.88).unwrap();
+        assert!(why.contains("\"Archive all\""), "{why}");
     }
 
     use super::*;
