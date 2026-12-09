@@ -207,10 +207,10 @@
                   { pkgs, ... }:
                   {
                     imports = [ ./nixos-module.nix ];
-                    # Three Chromes are live during the run (the module's persistent
-                    # one, and one each that smoke.sh and the scenarios spin up side
-                    # by side), so give the VM headroom: a GitHub runner's 4 cores
-                    # and well under its 16 GiB.
+                    # Four Chromes are live during the run (the module's persistent
+                    # one, and one each that smoke.sh, the scenarios and the text
+                    # eval spin up side by side), so give the VM headroom: a GitHub
+                    # runner's 4 cores and well under its 16 GiB.
                     virtualisation.cores = 4;
                     virtualisation.memorySize = 6144;
 
@@ -314,14 +314,24 @@
                           ];
                         }
                       }/tests/scenarios/run.mjs",
+                      # Name selectors against their eval's ground truth.
+                      "background text-eval env "
+                      "CHROME_BIN=${pkgs.ungoogled-chromium}/bin/chromium "
+                      "MCP_BIN=${config.packages.browser-session-mcp-ci}/bin/browser-session "
+                      "node ${
+                        pkgs.lib.fileset.toSource {
+                          root = ./.;
+                          fileset = ./tests;
+                        }
+                      }/tests/text-eval/run.mjs --check",
                   )
                   machine.wait_until_succeeds(
-                      "test -e /tmp/smoke.status -a -e /tmp/scenarios.status",
+                      "test -e /tmp/smoke.status -a -e /tmp/scenarios.status -a -e /tmp/text-eval.status",
                       timeout=timedelta(minutes=30),
                   )
                   failed = [
                       name
-                      for name in ("smoke", "scenarios")
+                      for name in ("smoke", "scenarios", "text-eval")
                       if machine.succeed(f"cat /tmp/{name}.status").strip() != "0"
                   ]
                   for name in failed:
