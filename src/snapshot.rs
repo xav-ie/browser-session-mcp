@@ -72,7 +72,9 @@ pub async fn snapshot(page: &Page, within: Option<i64>) -> Result<String> {
                 .iter()
                 .find(|n| n.backend_dom_node_id.as_ref().map(|b| *b.inner()) == Some(id))
                 .context(
-                    "that element isn't in the accessibility tree (hidden, or inside a frame)",
+                    "that element isn't in the accessibility tree: it is hidden (display: none, \
+                     or aria-hidden) or inside a frame. Take the snapshot without `selector`, which \
+                     shows frames in place, or pass a selector for a shown element around it",
                 )?;
             // The element itself shows even when it says nothing.
             let mut root = root.clone();
