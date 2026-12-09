@@ -95,6 +95,9 @@ impl ServerHandler for BrowserSessionServer {
     ) -> Result<CallToolResponse, McpError> {
         let args = request.arguments.unwrap_or_default();
         let name = request.name.as_ref();
+        if let Err(err) = check_args(name, &args) {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!("{err:#}"))]).into());
+        }
         // While a person has control with the takeover page open, the agent
         // keeps its hands off the session: nothing it does lands on the page
         // under them. A link nobody has opened yet, or whose page was closed,
@@ -468,6 +471,9 @@ impl BrowserSessionServer {
             None if reload => String::new(),
             None => bail!("`url` is required (or `reload: true` to load the current page again)"),
         };
+        if !url.is_empty() {
+            check_url(&url)?;
+        }
         let timeout_ms = optional_u64(&args, "timeout").unwrap_or(NAVIGATE_TIMEOUT_MS);
         let started = tokio::time::Instant::now();
         let page = sessions.active_page(&session_id).await?;
@@ -534,10 +540,14 @@ impl BrowserSessionServer {
                         ));
                     }
                 }
-                bail!(
-                    "{e:#} (session {session_id} is still open, on {})",
-                    now.as_deref().unwrap_or("about:blank")
-                );
+                let on = now.as_deref().unwrap_or("about:blank");
+                if on.starts_with("chrome-error:") {
+                    bail!(
+                        "{e:#}. Session {session_id} is still open, its tab on Chrome's error page; \
+                         navigate again once that's fixed"
+                    );
+                }
+                bail!("{e:#} (session {session_id} is still open, on {on})");
             }
         };
         let mut note = String::new();
@@ -808,11 +818,14 @@ impl BrowserSessionServer {
                         "`{sel}` is inside a frame; take the whole snapshot, which shows frames in place"
                     );
                 }
-                let el = page
-                    .find_element(css.as_str())
-                    .await
-                    .with_context(|| format!("finding `{sel}`"))?;
-                Some(*el.backend_node_id.inner())
+                // Found as the wait found it (DOM.querySelector misses
+                // shadow roots and fails on a document it hasn't fetched).
+                Some(top_backend_node(&page, &css).await?.ok_or_else(|| {
+                    anyhow!(
+                        "`{sel}` is inside a frame on the page, or just went away; take the whole snapshot, which shows \
+                         frames in place"
+                    )
+                })?)
             }
             None => None,
         };
@@ -1175,7 +1188,9 @@ impl BrowserSessionServer {
             );
         let v = iso_eval_function(&page, &decl).await?;
         if v.is_null() {
-            bail!("element `{css}` not found");
+            bail!(
+                "element `{css}` not found any more: it was there a moment ago, so the page re-rendered or removed it; check with take_snapshot and try again"
+            );
         }
         let how = v
             .get("how")
@@ -2009,7 +2024,7 @@ impl BrowserSessionServer {
         // A fresh load, watched from its start so its requests are counted.
         let inflight = InFlight::watch(&page).await?;
         let target = match optional_str(&args, "url") {
-            Some(url) => navigation::Target::Url(url),
+            Some(url) => navigation::Target::Url(check_url(url).map(|()| url)?),
             None => navigation::Target::Reload,
         };
         let loaded = navigation::load(
@@ -2020,7 +2035,9 @@ impl BrowserSessionServer {
         )
         .await?;
         if loaded.still_loading {
-            bail!("the page didn't finish loading within {timeout}ms");
+            bail!(
+                "the page didn't finish loading within {timeout}ms, so its timings would be partial; pass a longer `timeout` (at most 25000), or measure a lighter page"
+            );
         }
         inflight.idle(timeout).await;
         drop(inflight);
@@ -3328,6 +3345,187 @@ fn required_str<'a>(args: &'a JsonObject, field: &str) -> Result<&'a str> {
         .ok_or_else(|| anyhow!("{field} must be a non-empty string"))
 }
 
+/// The tool definitions, built once, for [`check_args`].
+static TOOL_DEFS: once_cell::sync::Lazy<Vec<Tool>> = once_cell::sync::Lazy::new(tool_defs);
+
+/// Check a call's arguments against its tool's input schema before anything
+/// runs: the tools read arguments leniently, so a value of the wrong kind
+/// (an object for `selector`, a string for `timeout`) would otherwise count
+/// as left out and fail later, or wait out a timeout, for an unclear reason.
+/// Also refuses the text `[object Object]`, which host code sends when it
+/// turns an object into a string by mistake.
+fn check_args(tool: &str, args: &JsonObject) -> Result<()> {
+    let Some(def) = TOOL_DEFS.iter().find(|t| t.name == tool) else {
+        let names: Vec<&str> = TOOL_DEFS.iter().map(|t| t.name.as_ref()).collect();
+        bail!(
+            "there is no tool named `{tool}`; this server's tools are {}",
+            names.join(", ")
+        );
+    };
+    let Some(Value::Object(props)) = def.input_schema.get("properties") else {
+        return Ok(());
+    };
+    check_props(tool, "", props, args)
+}
+
+fn check_props(tool: &str, path: &str, props: &JsonObject, args: &JsonObject) -> Result<()> {
+    for (key, value) in args {
+        if let Some(Value::Object(schema)) = props.get(key) {
+            check_value(tool, &format!("{path}{key}"), schema, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_value(tool: &str, path: &str, schema: &JsonObject, value: &Value) -> Result<()> {
+    // Null is how some hosts send a parameter left out.
+    if value.is_null() {
+        return Ok(());
+    }
+    let is_selector = path == "selector" || path.ends_with(".selector");
+    if let Some(Value::String(want)) = schema.get("type") {
+        let fits = match want.as_str() {
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            _ => true,
+        };
+        if !fits {
+            let got = match value {
+                Value::Bool(_) => "a boolean",
+                Value::Number(n) if want == "integer" && n.is_f64() => "a fraction",
+                Value::Number(_) => "a number",
+                Value::String(_) => "a string",
+                Value::Array(_) => "an array",
+                Value::Object(_) => "an object",
+                Value::Null => "null",
+            };
+            let mut shown = value.to_string();
+            if shown.len() > 80 {
+                shown = format!("{}...", shown.chars().take(77).collect::<String>());
+            }
+            if is_selector {
+                bail!(
+                    "`{path}` must be a CSS selector string, such as \"#submit\" or \"form button\" (or plain words, \
+                     such as \"the Submit button\"), but {tool} got {got}: {shown}. Pass the selector text itself."
+                );
+            }
+            let kind = match want.as_str() {
+                "string" => "a string",
+                "boolean" => "true or false",
+                "integer" => "a whole number",
+                "number" => "a number",
+                "object" => "an object",
+                "array" => "an array",
+                other => other,
+            };
+            bail!(
+                "`{path}` must be {kind}, but {tool} got {got}: {shown}. Fix it and call {tool} again."
+            );
+        }
+    }
+    match value {
+        Value::String(s) if s.starts_with("[object ") && s.ends_with(']') => {
+            let example = if is_selector {
+                " (a CSS selector such as \"#submit\", or plain words)"
+            } else {
+                ""
+            };
+            bail!(
+                "`{path}` is the text {s:?}: the calling code turned an object into a string. \
+                 Pass the value itself{example}, not an object."
+            );
+        }
+        Value::Number(n) => {
+            let n = n.as_f64().unwrap_or(0.0);
+            if let Some(min) = schema.get("minimum").and_then(Value::as_f64) {
+                if n < min {
+                    bail!("`{path}` must be at least {min}, but {tool} got {n}.");
+                }
+            }
+            if let Some(max) = schema.get("maximum").and_then(Value::as_f64) {
+                if n > max {
+                    bail!("`{path}` must be at most {max}, but {tool} got {n}.");
+                }
+            }
+        }
+        Value::Object(o) => {
+            if let Some(Value::Object(props)) = schema.get("properties") {
+                check_props(tool, &format!("{path}."), props, o)?;
+            }
+        }
+        Value::Array(items) => {
+            if let Some(Value::Object(item)) = schema.get("items") {
+                for (i, v) in items.iter().enumerate() {
+                    check_value(tool, &format!("{path}[{i}]"), item, v)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Refuse a selector that can't work as CSS before waiting on it: XPath,
+/// which would otherwise wait out the timeout, then go to Jev as words.
+pub(crate) fn check_selector(selector: &str) -> Result<()> {
+    check_selector_for(selector, jev::available())
+}
+
+/// [`check_selector`], suggesting plain words only when `words` work.
+pub(crate) fn check_selector_for(selector: &str, words: bool) -> Result<()> {
+    let s = selector.trim();
+    if s.is_empty() {
+        bail!("`selector` is empty; pass a CSS selector such as \"#submit\"");
+    }
+    let lower = s.to_ascii_lowercase();
+    let xpath = s.starts_with('/')
+        || s.starts_with("(/")
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || lower
+            .strip_prefix("xpath")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['=', ':', '-', ' ', '(']));
+    if xpath {
+        let words = if words {
+            ", or plain words such as \"the Submit button\""
+        } else {
+            ""
+        };
+        bail!(
+            "`{s}` looks like XPath, which selectors don't support; use CSS, such as \
+             \"button[type=submit]\" or \"#login a\"{words}. take_snapshot shows what is on the page."
+        );
+    }
+    Ok(())
+}
+
+/// Refuse a URL with no scheme, which Chrome won't load ("example.com",
+/// "localhost:3000"), naming the URL to pass instead.
+fn check_url(url: &str) -> Result<()> {
+    let scheme = url
+        .split_once(':')
+        .filter(|(s, rest)| {
+            let mut c = s.chars();
+            c.next().is_some_and(|f| f.is_ascii_alphabetic())
+                && c.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                // host:port, not a scheme
+                && !rest.split('/').next().is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        });
+    if scheme.is_none() {
+        let local =
+            url.starts_with("localhost") || url.starts_with("127.") || url.starts_with("[::1]");
+        bail!(
+            "`url` {url:?} has no scheme, so Chrome can't load it; pass {}://{url}",
+            if local { "http" } else { "https" }
+        );
+    }
+    Ok(())
+}
+
 fn optional_str<'a>(args: &'a JsonObject, field: &str) -> Option<&'a str> {
     args.get(field).and_then(|v| v.as_str())
 }
@@ -3486,28 +3684,10 @@ pub(crate) async fn icon_hints(
 ) -> std::collections::HashMap<i64, String> {
     use chromiumoxide::cdp::browser_protocol::dom::ResolveNodeParams;
     let mut out = std::collections::HashMap::new();
-    if ids.is_empty()
-        || iso_eval_top(page, "function() { return true; }")
-            .await
-            .is_err()
-    {
+    if ids.is_empty() {
         return out;
     }
-    let Some(key) = page
-        .mainframe()
-        .await
-        .ok()
-        .flatten()
-        .map(|f| format!("{}:{}", page.target_id().as_ref(), f.as_ref()))
-    else {
-        return out;
-    };
-    let Some(world) = ISO_WORLDS
-        .lock()
-        .expect("iso worlds lock")
-        .get(&key)
-        .cloned()
-    else {
+    let Some(world) = top_world(page).await else {
         return out;
     };
     let decl = concat!(
@@ -3542,6 +3722,56 @@ pub(crate) async fn icon_hints(
     .await;
     out.extend(hints.into_iter().flatten());
     out
+}
+
+/// The tab's top document's isolated world (see [`iso_eval_top`]), made
+/// fresh if it was stale.
+async fn top_world(page: &Page) -> Option<IsoWorld> {
+    iso_eval_top(page, "function() { return true; }")
+        .await
+        .ok()?;
+    let key = page
+        .mainframe()
+        .await
+        .ok()
+        .flatten()
+        .map(|f| format!("{}:{}", page.target_id().as_ref(), f.as_ref()))?;
+    ISO_WORLDS
+        .lock()
+        .expect("iso worlds lock")
+        .get(&key)
+        .cloned()
+}
+
+/// The backend node id of the element `css` finds the way the tools do
+/// (through shadow roots too), when it is in the top document; `None` when
+/// nothing matches there.
+async fn top_backend_node(page: &Page, css: &str) -> Result<Option<i64>> {
+    use chromiumoxide::cdp::browser_protocol::dom::DescribeNodeParams;
+    let world = top_world(page)
+        .await
+        .ok_or_else(|| anyhow!("the page has no document to look in yet"))?;
+    let decl = format!(
+        "function() {{ {deep} var h = __bsDeep({sel}); \
+         return h && h.el.ownerDocument === document ? h.el : null; }}",
+        deep = jev::DEEP_FIND_JS,
+        sel = js_str(css),
+    );
+    let call = CallFunctionOnParams::builder()
+        .function_declaration(decl)
+        .execution_context_id(world.context_id)
+        .return_by_value(false)
+        .build()
+        .map_err(|e| anyhow!("CallFunctionOn builder: {e}"))?;
+    let found = page.execute(call).await?;
+    let Some(object) = found.result.result.object_id.clone() else {
+        return Ok(None);
+    };
+    let node = page
+        .execute(DescribeNodeParams::builder().object_id(object).build())
+        .await
+        .context("DOM.describeNode")?;
+    Ok(Some(*node.result.node.backend_node_id.inner()))
 }
 
 /// One cached isolated world: its context id and the marker set inside it
@@ -3710,6 +3940,7 @@ async fn resolve_and_wait_for(
         );
         return Ok((res.css, Some(note)));
     }
+    check_selector(selector)?;
     // Prose can never match as CSS, so it gets one immediate check instead
     // of waiting out the timeout before Jev is asked.
     let css_wait = if jev::available() && looks_like_prose(selector) {
@@ -5449,7 +5680,10 @@ struct Measured {
     rect: Rect,
     /// The viewport's size.
     view: (f64, f64),
-    /// In full view, and what is at its center is it.
+    /// In full view, within the window and every box around it that clips
+    /// (a scrolling list, a frame), and what is at its center is it. The
+    /// center alone can land on a box around it, as on the scrolling box
+    /// that hides a row below its fold, so that doesn't count as shown.
     shown: bool,
     /// Inside a scrolling box or a frame, which the page's wheel doesn't scroll.
     inner: bool,
@@ -5466,6 +5700,20 @@ async fn measure(page: &Page, selector: &str, reveal: Reveal) -> Result<Measured
     };
     let decl = format!(
         "function() {{ {deep} var sel = {sel}; var h = __bsDeep(sel); if (!h) return null; \
+         var cut = function(el, r) {{ var a = [r.left, r.top, r.right, r.bottom]; \
+           for (var n = el; n; ) {{ \
+             var p = n.parentElement || (n.getRootNode && n.getRootNode().host) || null; \
+             if (!p) {{ var fe = null; try {{ fe = n.ownerDocument.defaultView.frameElement; }} catch (e) {{}} if (!fe) return false; \
+               var fr = fe.getBoundingClientRect(), dx = fr.left + fe.clientLeft, dy = fr.top + fe.clientTop; \
+               a = [a[0] + dx, a[1] + dy, a[2] + dx, a[3] + dy]; n = fe; continue; }} \
+             n = p; var d = n.ownerDocument; if (n === d.documentElement || n === d.body) continue; \
+             var s = d.defaultView.getComputedStyle(n); if (s.display === 'contents') continue; \
+             var c = n.getBoundingClientRect(), x0 = c.left + n.clientLeft, y0 = c.top + n.clientTop; \
+             if (s.overflowX !== 'visible' && off(a[0], a[2], x0, n.clientWidth)) return true; \
+             if (s.overflowY !== 'visible' && off(a[1], a[3], y0, n.clientHeight)) return true; }} \
+           return false; }}; \
+         var off = function(lo, hi, from, size) {{ return hi - lo <= size + 1 ? lo < from - 1 || hi > from + size + 1 \
+           : (lo + hi) / 2 < from || (lo + hi) / 2 > from + size; }}; \
          var shown = function(h) {{ var el = h.el, r = el.getBoundingClientRect(); if (!r.width && !r.height) return false; \
            var w = el.ownerDocument.defaultView || window; \
            if (r.left < 0 || r.top < 0 || r.right > w.innerWidth || r.bottom > w.innerHeight) return false; \
@@ -5473,7 +5721,7 @@ async fn measure(page: &Page, selector: &str, reveal: Reveal) -> Result<Measured
            if (x < 0 || y < 0 || x + r.width > innerWidth || y + r.height > innerHeight) return false; \
            var root = el.getRootNode(); \
            var at = (root.elementFromPoint ? root : el.ownerDocument).elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); \
-           return !!at && (at === el || el.contains(at) || at.contains(el)); }}; \
+           return !!at && (at === el || el.contains(at) || at.contains(el)) && !cut(el, r); }}; \
          var mode = {mode:?}; \
          if (mode === 'center' || (mode === 'reveal' && !shown(h))) {{ \
            h.el.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}}); h = __bsDeep(sel); if (!h) return null; }} \
@@ -5492,7 +5740,7 @@ async fn measure(page: &Page, selector: &str, reveal: Reveal) -> Result<Measured
     let a = v
         .as_array()
         .filter(|a| a.len() == 8)
-        .ok_or_else(|| anyhow!("element `{selector}` not found or not visible"))?;
+        .ok_or_else(|| anyhow!("element `{selector}` not found or not visible: it has no box on the page (display: none, collapsed, or removed); open what holds it first (a menu, tab or dialog), or check it with take_snapshot"))?;
     let n = |i: usize| a[i].as_f64().unwrap_or(0.0);
     Ok(Measured {
         rect: Rect {
@@ -5763,12 +6011,15 @@ async fn hit_at(page: &Page, (x, y): (f64, f64), target: Option<&str>) -> Result
            else if (r.width < 1 || r.height < 1) why = 'has no size (collapsed or not laid out)'; \
            for (var a = target; !why && a && a.nodeType === 1; a = a.parentElement || (a.getRootNode().host || null)) \
              if (parseFloat(getComputedStyle(a).opacity) === 0) why = 'is invisible (opacity 0' + (a === target ? '' : ' on ' + __bsDesc(a)) + ')'; \
-           for (var c = target.parentElement; !why && c && c !== document.body; c = c.parentElement) {{ \
+           var host = function(n) {{ return n.parentElement || n.getRootNode().host || null; }}; \
+           for (var a = target, b = host(a); !why && b; a = b, b = host(b)) \
+             if (b.tagName === 'DETAILS' && !b.open && a.tagName !== 'SUMMARY') why = 'is inside ' + __bsDesc(b) + ', which is closed; open it first (click its summary)'; \
+           for (var c = host(target); !why && c && c !== document.body; c = host(c)) {{ \
              var s = getComputedStyle(c); \
-             if (s.overflowX === 'visible' && s.overflowY === 'visible') continue; \
+             if (s.display === 'contents' || (s.overflowX === 'visible' && s.overflowY === 'visible')) continue; \
              var cr = c.getBoundingClientRect(); \
              if (Math.min(r.bottom, cr.bottom) - Math.max(r.top, cr.top) < 1 || Math.min(r.right, cr.right) - Math.max(r.left, cr.left) < 1) \
-               why = 'is cut off by ' + __bsDesc(c) + ', which clips it (a collapsed section, or scrolled out of it); open or scroll that first'; }} \
+               why = 'is cut off by ' + __bsDesc(c) + ', which clips it where scrolling doesn\\'t reveal it (a folded or collapsed section); open or expand that first'; }} \
            if (!why) {{ var spots = [[.5, .2], [.5, .8], [.2, .5], [.8, .5], [.25, .25], [.75, .25], [.25, .75], [.75, .75]]; \
              for (var k = 0; k < spots.length && !alt; k++) {{ \
                var px = r.left + r.width * spots[k][0], py = r.top + r.height * spots[k][1]; \
@@ -5823,11 +6074,7 @@ async fn check_point(
             at.0, at.1
         );
         if let Ok(Value::String(cover)) = iso_eval_top(page, &decl).await {
-            bail!(
-                "{label} is covered by {cover} at ({:.0}, {:.0}), so nothing was clicked; close or remove what covers it (a popup, banner or overlay), or target that element if it is what you meant",
-                at.0,
-                at.1
-            );
+            return Err(covered(label, &cover, at));
         }
     }
     let hit = hit_at(page, at, target).await?;
@@ -5864,14 +6111,28 @@ async fn check_point(
                 return Ok(again.hit);
             }
         }
-        bail!(
-            "{label} is covered by {} at ({:.0}, {:.0}), so nothing was clicked; close or remove what covers it (a popup, banner or overlay), or target that element if it is what you meant",
-            hit.hit,
-            at.0,
-            at.1
-        );
+        return Err(covered(label, &hit.hit, at));
     }
     Ok(hit.hit)
+}
+
+/// The error for a click whose point something else covers. `act` reads
+/// the cover back out of it, between "is covered by" and " at (".
+fn covered(label: &str, cover: &str, at: (f64, f64)) -> anyhow::Error {
+    // A frame over the page is most often another site's popup or consent
+    // dialog: its own buttons close it, and the snapshot shows them.
+    let how = if cover.starts_with("iframe") || cover.starts_with("frame") {
+        "it is a frame, most often another site's popup or consent dialog: find its close or \
+         accept button with take_snapshot, which shows frames in place, and click that first"
+    } else {
+        "close or remove what covers it (a popup, banner or overlay), or target that element if it \
+         is what you meant"
+    };
+    anyhow!(
+        "{label} is covered by {cover} at ({:.0}, {:.0}), so nothing was clicked; {how}",
+        at.0,
+        at.1
+    )
 }
 
 /// Where the page is after an action, for its result: the URL and title,
@@ -6439,7 +6700,9 @@ async fn focus_element(page: &Page, selector: &str) -> Result<()> {
         sel = serde_json::to_string(selector).unwrap_or_else(|_| "''".to_string())
     );
     if iso_eval_function(page, &decl).await?.as_bool() != Some(true) {
-        bail!("element `{selector}` not found");
+        bail!(
+            "element `{selector}` not found any more: it was there a moment ago, so the page re-rendered or removed it; check with take_snapshot and try again"
+        );
     }
     Ok(())
 }
@@ -6592,46 +6855,139 @@ async fn dispatch_key(page: &Page, key: &str) -> Result<()> {
 async fn wait_for_selector(page: &Page, selector: &str, timeout_ms: u64) -> Result<()> {
     let sel = selector.to_string();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    // Invalid CSS throws; it is reported at once instead of waited on.
     let decl = format!(
-        "function() {{ {deep} return !!__bsDeep({css}); }}",
+        "function() {{ {deep} try {{ return !!__bsDeep({css}); }} \
+         catch (e) {{ if (e && e.name === 'SyntaxError') return 'invalid'; throw e; }} }}",
         deep = jev::DEEP_FIND_JS,
-        css = serde_json::to_string(&sel).unwrap_or_else(|_| "''".to_string())
+        css = js_str(&sel)
     );
-    let found = |v: Result<Value>| v.ok().and_then(|v| v.as_bool()) == Some(true);
+    let found = |v: &Result<Value>| v.as_ref().ok().and_then(|v| v.as_bool()) == Some(true);
     loop {
         // The frame this call already works in first: a reference such as
         // an option list's could name something there and, stale, in the
         // top document too. Then the top document, then the frames page
         // scripts can't reach; where it's found, the call works on.
         if let Some(frame) = crate::frames::current() {
-            if found(crate::frames::eval(&frame, &decl).await) {
+            if found(&crate::frames::eval(&frame, &decl).await) {
                 return Ok(());
             }
         }
-        if found(iso_eval_top(page, &decl).await) {
+        let top = iso_eval_top(page, &decl).await;
+        if found(&top) {
             crate::frames::set_current(None);
             return Ok(());
+        }
+        if matches!(&top, Ok(Value::String(s)) if s == "invalid") {
+            return Err(invalid_css(&sel));
         }
         // All the frames at once: one at a time, a page of ad frames made
         // each look, and so the whole wait, run long.
         let frames = crate::frames::closed(page).await;
         let hits =
             futures::future::join_all(frames.iter().map(|f| crate::frames::eval(f, &decl))).await;
-        if let Some(i) = hits.into_iter().position(found) {
+        if let Some(i) = hits.iter().position(found) {
             crate::frames::set_current(frames.into_iter().nth(i));
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
+            let why = why_missing(page, &sel).await;
             // A plain-language selector isn't waited for as CSS (see
             // resolve_and_wait_for), so there was no wait to time out.
             if timeout_ms == 0 {
-                bail!("nothing matches {sel} as CSS");
+                bail!("nothing matches {sel} as CSS{why}");
             }
-            bail!("timed out waiting for selector {sel}");
+            bail!(
+                "nothing matched selector {sel} within {timeout_ms}ms{why}. Check it against \
+                 take_snapshot, or pass a longer `timeout` if the page is slow"
+            );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+/// Why nothing matches `selector`, as text to append to an error (empty
+/// when there's nothing to say): the page still loading or on Chrome's
+/// error page, the part of the selector that does match, the parts nothing
+/// on the page has, and ids or classes like those. Best effort.
+async fn why_missing(page: &Page, selector: &str) -> String {
+    if selector.starts_with("jev-ref:") {
+        return ": the element Jev picked is gone, so the page changed; try again".to_string();
+    }
+    let decl = MISSING_JS.replace("@@SEL@@", &js_str(selector));
+    match iso_eval_function(page, &decl).await {
+        Ok(Value::String(s)) if !s.is_empty() => format!(": {s}"),
+        _ => String::new(),
+    }
+}
+
+/// See [`why_missing`].
+const MISSING_JS: &str = r#"function() {
+  var sel = @@SEL@@, out = [];
+  var count = function(s) { try { return document.querySelectorAll(s).length; } catch (e) { return 0; } };
+  if (/^chrome-error:/.test(location.href)) return "the tab shows Chrome's error page, so the last navigate failed; navigate again";
+  if (document.readyState !== 'complete') out.push('the page is still loading');
+  else if (!document.body || document.body.querySelectorAll('*').length < 5) out.push('the page is nearly empty (it may not have rendered yet)');
+  // The selector's compounds, split at combinators outside brackets and quotes.
+  var toks = [], cur = '', depth = 0, q = '';
+  for (var i = 0; i < sel.length; i++) {
+    var c = sel[i];
+    if (q) { cur += c; if (c === q) q = ''; continue; }
+    if (c === '"' || c === "'") { q = c; cur += c; continue; }
+    if (c === '[' || c === '(') depth++;
+    if (c === ']' || c === ')') depth--;
+    if (depth === 0 && c === ',') return out.join('; ');
+    if (depth === 0 && /[\s>+~]/.test(c)) {
+      if (cur) toks.push(cur);
+      cur = '';
+      if (!/\s/.test(c)) toks.push(c);
+      continue;
+    }
+    cur += c;
+  }
+  if (cur) toks.push(cur);
+  var parts = [];
+  for (var k = 0; k < toks.length; k++) if (!/^[>+~]$/.test(toks[k])) parts.push(k);
+  var good = -1, n = 0;
+  for (var p = 0; p < parts.length; p++) {
+    var m = count(toks.slice(0, parts[p] + 1).join(' '));
+    if (!m) break;
+    good = p; n = m;
+  }
+  if (good === parts.length - 1) return out.join('; ');
+  if (good >= 0) {
+    out.push('`' + toks.slice(0, parts[good] + 1).join(' ') + '` matches ' + n + ' element' + (n === 1 ? '' : 's') +
+      ', but nothing matches the rest, `' + toks.slice(parts[good] + 1).join(' ') + '`, from there');
+  }
+  // The first compound that fails, piece by piece.
+  var compound = toks[parts[good + 1]] || '';
+  var simple = compound.match(/\[(?:[^\]"']|"[^"]*"|'[^']*')*\]|::?[\w-]+(?:\([^)]*\))?|[#.][\w-]+|[\w-]+|\*/g) || [];
+  simple = simple.filter(function(s) { return s[0] !== ':'; });
+  var none = simple.filter(function(s) { return !count(s); });
+  if (none.length) {
+    out.push('nothing on the page matches ' + none.map(function(s) { return '`' + s + '`'; }).join(' or '));
+    // Ids and classes like the missing ones: a typo, or a generated suffix.
+    var like = [];
+    none.forEach(function(s) {
+      if (s[0] !== '#' && s[0] !== '.') return;
+      var want = s.slice(1).toLowerCase();
+      if (want.length < 3) return;
+      var all = document.querySelectorAll(s[0] === '#' ? '[id]' : '[class]');
+      for (var a = 0; a < all.length && a < 5000 && like.length < 5; a++) {
+        var cls = all[a].getAttribute('class') || '';
+        var names = s[0] === '#' ? [all[a].id] : cls.split(/\s+/);
+        names.forEach(function(nm) {
+          var l = nm.toLowerCase(), cand = s[0] + nm;
+          if (l.length >= 3 && l !== want && (l.indexOf(want) >= 0 || (l.length >= 4 && want.indexOf(l) >= 0)) && like.indexOf(cand) < 0 && like.length < 5) like.push(cand);
+        });
+      }
+    });
+    if (like.length) out.push('similar on the page: ' + like.join(', '));
+  } else if (simple.length > 1) {
+    out.push('each of ' + simple.map(function(s) { return '`' + s + '`'; }).join(', ') + ' matches something, but no one element has them all');
+  }
+  return out.join('; ');
+}"#;
 
 /// Wait until `needle` shows in the visible text of the tab's top document
 /// or one of the frames page scripts can't reach. The check of wait_for's
@@ -6639,7 +6995,7 @@ async fn wait_for_selector(page: &Page, selector: &str, timeout_ms: u64) -> Resu
 async fn wait_for_text(page: &Page, needle: &str, timeout_ms: u64) -> Result<()> {
     let body = text_shown_fn(needle);
     let body = &body;
-    wait_until(
+    let waited = wait_until(
         || async move {
             if iso_eval_top(page, body).await?.as_bool().unwrap_or(false) {
                 return Ok(true);
@@ -6658,7 +7014,31 @@ async fn wait_for_text(page: &Page, needle: &str, timeout_ms: u64) -> Result<()>
         },
         timeout_ms,
     )
-    .await
+    .await;
+    if waited.is_ok() {
+        return Ok(());
+    }
+    // What the page has instead: the text in other capitals, or in its
+    // markup but not shown.
+    let why = format!(
+        "function() {{ var n = {}, b = document.body; \
+         if (/^chrome-error:/.test(location.href)) return \"the tab shows Chrome's error page, so the last navigate failed\"; \
+         if (!b) return 'the page has no body yet'; \
+         var shown = String(b.innerText || ''); \
+         if (shown.toLowerCase().includes(n.toLowerCase())) return 'the page shows it in other capitals, and text matching is case sensitive'; \
+         if (String(b.textContent || '').includes(n)) return 'it is in the page but not shown (hidden, or in a closed menu or tab)'; \
+         if (document.readyState !== 'complete') return 'the page is still loading'; \
+         return ''; }}",
+        js_str(needle)
+    );
+    let why = match iso_eval_top(page, &why).await {
+        Ok(Value::String(s)) if !s.is_empty() => format!(": {s}"),
+        _ => String::new(),
+    };
+    bail!(
+        "the text {needle:?} didn't show on the page within {timeout_ms}ms{why}. Check the exact \
+         wording with take_snapshot, or pass a longer `timeout` if the page is slow"
+    )
 }
 
 /// What a selector wait waits for.
@@ -6692,6 +7072,7 @@ async fn wait_for_selector_state(
     state: SelectorState,
     timeout_ms: u64,
 ) -> Result<()> {
+    check_selector(selector)?;
     if state == SelectorState::Attached {
         return wait_for_selector(page, selector, timeout_ms).await;
     }
@@ -6704,8 +7085,24 @@ async fn wait_for_selector_state(
         css = serde_json::to_string(selector).unwrap_or_else(|_| "''".to_string()),
         want = state == SelectorState::Visible,
     );
+    let eval = |decl: String| async move {
+        match crate::frames::current() {
+            Some(frame) => crate::frames::eval(&frame, &decl).await,
+            None => iso_eval_top(page, &decl).await,
+        }
+    };
+    if !selector.starts_with("jev-ref:") {
+        let check = format!(
+            "function() {{ try {{ document.createDocumentFragment().querySelector({}); return true; }} \
+             catch (e) {{ return false; }} }}",
+            js_str(selector)
+        );
+        if eval(check).await.ok().and_then(|v| v.as_bool()) == Some(false) {
+            return Err(invalid_css(selector));
+        }
+    }
     let decl = &decl;
-    wait_until(
+    let waited = wait_until(
         || async move {
             let v = match crate::frames::current() {
                 Some(frame) => crate::frames::eval(&frame, decl).await,
@@ -6715,15 +7112,58 @@ async fn wait_for_selector_state(
         },
         timeout_ms,
     )
-    .await
-    .with_context(|| {
-        let what = if state == SelectorState::Visible {
-            "to show"
+    .await;
+    if waited.is_ok() {
+        return Ok(());
+    }
+    if state == SelectorState::Hidden {
+        bail!(
+            "{selector} still shows after {timeout_ms}ms; whatever should remove it (a dialog's \
+             close, a load finishing) hasn't happened, so check the page with take_screenshot"
+        );
+    }
+    // Why the match doesn't show, or that there is none.
+    let why = format!(
+        "function() {{ {deep} var h = __bsDeep({css}); if (!h) return null; var el = h.el; \
+         if (!el.getClientRects().length) {{ \
+           for (var n = el; n && n.nodeType === 1; n = n.parentElement) \
+             if (getComputedStyle(n).display === 'none') \
+               return n === el ? 'it has display: none' : 'an element around it (' + n.tagName.toLowerCase() + (n.id ? '#' + n.id : '') + ') has display: none'; \
+           return 'it has no box (not rendered)'; }} \
+         if (getComputedStyle(el).visibility === 'hidden') return 'it has visibility: hidden'; \
+         if (parseFloat(getComputedStyle(el).opacity) === 0) return 'it is fully transparent (opacity: 0)'; \
+         return ''; }}",
+        deep = jev::DEEP_FIND_JS,
+        css = js_str(selector),
+    );
+    match eval(why).await {
+        Ok(Value::String(why)) if !why.is_empty() => bail!(
+            "{selector} is on the page but didn't show within {timeout_ms}ms: {why}. It may show only \
+             after another step (opening its menu, tab or dialog); wait with state \"attached\" if \
+             being on the page is enough"
+        ),
+        Ok(Value::Null) => bail!(
+            "nothing matched selector {selector} within {timeout_ms}ms, so nothing showed{}. Check it \
+             against take_snapshot, or pass a longer `timeout` if the page is slow",
+            why_missing(page, selector).await
+        ),
+        _ => bail!(
+            "{selector} didn't show within {timeout_ms}ms; pass a longer `timeout` if the page is slow"
+        ),
+    }
+}
+
+/// The error for a selector that isn't valid CSS.
+fn invalid_css(selector: &str) -> anyhow::Error {
+    anyhow!(
+        "`{selector}` isn't valid CSS, so nothing can match it; fix its syntax (quote attribute \
+         values, as in input[name=\"q\"]; XPath and :contains() aren't CSS){}",
+        if jev::available() {
+            ", or describe the element in plain words"
         } else {
-            "to go away"
-        };
-        format!("waiting for {selector} {what}")
-    })
+            ""
+        }
+    )
 }
 
 /// An action's `waitFor`: what to wait for once it's done, so a page that
@@ -6758,7 +7198,7 @@ impl Settle {
         }
         let selector = match optional_str(spec, "selector") {
             Some(s) => Some((
-                s.to_string(),
+                check_selector(s).map(|()| s.to_string())?,
                 SelectorState::parse(optional_str(spec, "state"))?,
             )),
             None => None,
@@ -7010,7 +7450,7 @@ where
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
-            bail!("timed out");
+            bail!("timed out after {timeout_ms}ms");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -8221,6 +8661,126 @@ fn object_schema(props: &[(&str, &Value, &str)], required: &[&str]) -> JsonObjec
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    fn args(v: Value) -> JsonObject {
+        v.as_object().cloned().expect("an object")
+    }
+
+    fn arg_error(tool: &str, v: Value) -> String {
+        format!("{:#}", check_args(tool, &args(v)).expect_err("refused"))
+    }
+
+    #[test]
+    fn args_of_the_wrong_kind_are_refused_up_front() {
+        let e = arg_error(
+            "click",
+            json!({ "sessionId": "s", "selector": { "css": "#go" } }),
+        );
+        assert!(
+            e.contains("`selector` must be a CSS selector string"),
+            "{e}"
+        );
+        assert!(e.contains("click got an object"), "{e}");
+        let e = arg_error(
+            "wait_for",
+            json!({ "sessionId": "s", "selector": "[object Object]" }),
+        );
+        assert!(e.contains("turned an object into a string"), "{e}");
+        let e = arg_error(
+            "wait_for",
+            json!({ "sessionId": "s", "text": "Hi", "timeout": "5000" }),
+        );
+        assert!(
+            e.contains("`timeout` must be a whole number, but wait_for got a string"),
+            "{e}"
+        );
+        let e = arg_error(
+            "wait_for",
+            json!({ "sessionId": "s", "text": "Hi", "timeout": 1.5 }),
+        );
+        assert!(e.contains("got a fraction"), "{e}");
+        let e = arg_error(
+            "click",
+            json!({ "sessionId": "s", "selector": "#go", "waitFor": { "selector": ["#done"] } }),
+        );
+        assert!(
+            e.contains("`waitFor.selector` must be a CSS selector string"),
+            "{e}"
+        );
+        let e = arg_error(
+            "navigate",
+            json!({ "sessionId": 7, "url": "https://x.test/" }),
+        );
+        assert!(e.contains("`sessionId` must be a string"), "{e}");
+        let e = arg_error("no_such_tool", json!({}));
+        assert!(
+            e.contains("no tool named `no_such_tool`") && e.contains("navigate"),
+            "{e}"
+        );
+        // Right kinds, and null for a parameter left out, pass.
+        check_args(
+            "click",
+            &args(json!({ "sessionId": "s", "selector": "#go", "timeout": 500, "x": null })),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn xpath_is_refused_as_a_selector() {
+        for s in [
+            "//button[@id='go']",
+            "(//a)[1]",
+            "./div",
+            "xpath=//a",
+            "xpath-none",
+            "XPath: //a",
+        ] {
+            let e = format!("{:#}", check_selector_for(s, true).expect_err(s));
+            assert!(
+                e.contains("looks like XPath") && e.contains("plain words"),
+                "{e}"
+            );
+        }
+        let e = format!("{:#}", check_selector_for("//a", false).unwrap_err());
+        assert!(!e.contains("plain words"), "{e}");
+        assert!(check_selector_for("   ", false).is_err());
+        for s in [
+            "#go",
+            "form button",
+            "the login button",
+            "xpathish",
+            "a[href^='/']",
+        ] {
+            check_selector_for(s, true).unwrap();
+        }
+    }
+
+    #[test]
+    fn urls_need_a_scheme() {
+        let e = format!("{:#}", check_url("example.com/a").unwrap_err());
+        assert!(e.contains("pass https://example.com/a"), "{e}");
+        let e = format!("{:#}", check_url("localhost:3000").unwrap_err());
+        assert!(e.contains("pass http://localhost:3000"), "{e}");
+        for u in [
+            "https://x.test/",
+            "about:blank",
+            "data:text/html,<p>hi",
+            "http://localhost:3000/",
+        ] {
+            check_url(u).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_frame_over_a_click_is_named_as_a_popup() {
+        let e = covered("button#go", "iframe#consent", (10.0, 20.0)).to_string();
+        assert!(
+            e.contains("is covered by iframe#consent at (10, 20)") && e.contains("take_snapshot"),
+            "{e}"
+        );
+        let e = covered("button#go", "div#veil", (10.0, 20.0)).to_string();
+        assert!(e.contains("close or remove what covers it"), "{e}");
+    }
 
     /// The agent docs' tool reference is rendered from these definitions,
     /// and their shared guide is published from the plugin's agent doc;

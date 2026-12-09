@@ -359,6 +359,39 @@ const SCENARIOS = [
     },
   },
   {
+    id: "scrolling-boxes",
+    about: "A click scrolls its target into view inside scrolling boxes (nested, in a shadow root or a frame, sideways, under a sticky header), and refuses what no scroll reveals",
+    async run({ call, raw, session }) {
+      // Humanized, as sessions start, and with plain input.
+      for (const humanize of [true, false]) {
+        const sessionId = await session({ humanize });
+        const targets = [
+          ["#vp > :nth-child(20)", "r20"],
+          ['#sp > [data-row="8"]', "c8"],
+          ["#deep", "deep"],
+          ["#s18", "s18"],
+          ["#k12", "k12"],
+          ["#under", "under"],
+          ["#framed", "framed"],
+        ];
+        for (const [selector, id] of targets) {
+          await call("navigate", { sessionId, url: `${SITE}/scrollers.html` });
+          const r = await raw("click", { sessionId, selector });
+          const log = await js(call, sessionId, "JSON.stringify(window.__log)");
+          expect(!r.isError && log === JSON.stringify([id]), `${selector} (humanize ${humanize}) was clicked: ${log} ${text(r).slice(0, 200)}`);
+        }
+        await call("navigate", { sessionId, url: `${SITE}/scrollers.html` });
+        const folded = await raw("click", { sessionId, selector: "#folded-btn", timeout: 1000 });
+        expect(folded.isError && text(folded).includes("cut off by div#folded") && text(folded).includes("scrolling doesn't reveal"), `a folded section refuses: ${text(folded).slice(0, 240)}`);
+        const clipped = await raw("click", { sessionId, selector: "#clipped-btn", timeout: 1000 });
+        expect(clipped.isError && text(clipped).includes("cut off by div#clipped"), `a clip that doesn't scroll refuses: ${text(clipped).slice(0, 240)}`);
+        const closed = await raw("click", { sessionId, selector: "#closed-btn", timeout: 1000 });
+        expect(closed.isError && text(closed).includes("is inside details#closed") && text(closed).includes("which is closed"),`a closed details refuses: ${text(closed).slice(0, 240)}`);
+        expect((await js(call, sessionId, "window.__log.length")) === 0, "nothing was clicked");
+      }
+    },
+  },
+  {
     id: "lean-snapshots",
     about: "Snapshots leave out per-line text boxes and empty wrappers, take one part of the page, and wait_for finds text in shadow roots",
     async run({ call, raw, session }) {
