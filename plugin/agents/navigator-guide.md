@@ -200,13 +200,15 @@ Every tool that takes a `selector` takes three kinds:
   selector to pick one by, and when none does it fails naming the near
   misses ("Archive all" for "Archive") once the page has stopped changing.
 - **CSS**, for structure the snapshot doesn't name (`#cart .line-item`).
-- **Plain words** (`the login button`), when the server has
-  `TYPESAFE_API_KEY`: the Jev decision model picks the element. A selector
-  that matches nothing as CSS is retried this way automatically; a `jev:`
-  prefix goes straight to Jev. A few hundred milliseconds and a fraction of
-  a cent per pick; the confirmation names what was picked and its
-  confidence, and it fails closed (an error, never a guess) when unsure or
-  unconfigured.
+- **Plain words** (`the login button`). Words that match nothing as CSS
+  are first looked for as a control's exact name, as if quoted, with no
+  model. Otherwise, when the server has `TYPESAFE_API_KEY`, the Jev
+  decision model picks the element (a `jev:` prefix goes straight to Jev).
+  A few hundred milliseconds and a fraction of a cent per pick; the
+  confirmation names what was picked and its confidence, and it fails
+  closed (an error, never a guess) when unsure, unconfigured, or when its
+  pick only nearly matches your words ("Archive all" for "Archive"): if
+  that is the one, pass its name quoted.
 
 The loop:
 

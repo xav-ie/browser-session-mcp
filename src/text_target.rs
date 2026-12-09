@@ -40,6 +40,9 @@ pub struct Target {
     pub name: String,
     /// The snapshot cut a long name short ("..."): match its start.
     pub prefix: bool,
+    /// Only controls count (links, buttons, fields, elements with a role),
+    /// not text: for plain words, which may name a heading or a question.
+    pub controls_only: bool,
 }
 
 impl std::fmt::Display for Target {
@@ -120,12 +123,17 @@ pub fn parse(selector: &str) -> Option<Target> {
     } else {
         name.to_string()
     };
-    Some(Target { role, name, prefix })
+    Some(Target {
+        role,
+        name,
+        prefix,
+        controls_only: false,
+    })
 }
 
 /// `__bsByName(name, role, prefix)` → `{ shown, hidden, quiet, hit?, desc?,
 /// many?, near? }`. With exactly one shown match it is kept for `jev-ref:`.
-const BY_NAME_JS: &str = r#"var __bsByName = function(text, role, prefix) {
+const BY_NAME_JS: &str = r#"var __bsByName = function(text, role, prefix, controlsOnly) {
   var norm = function(s) { return String(s == null ? '' : s).replace(/[\s\u00a0\u200b\u200c\u200d\ufeff]+/g, ' ').trim().toLowerCase(); };
   var want = norm(text), wantRole = role || '';
   var eq = prefix ? function(s) { return s.indexOf(want) === 0; } : function(s) { return s === want; };
@@ -286,6 +294,8 @@ const BY_NAME_JS: &str = r#"var __bsByName = function(text, role, prefix) {
     for (var n = up(el); n; n = up(n)) if (seen.has(n)) outer.add(n);
   });
   found = found.filter(function(el) { return !outer.has(el); });
+  // A label tied to no field (its `for` names nothing) is text, not a control.
+  if (controlsOnly) found = found.filter(function(el) { return el.matches && el.matches(ACTION) && !(el.tagName === 'LABEL' && !el.control); });
   var shown = found.filter(shows);
   var hidden = found.length - shown.length;
   // Text that is no control (a heading over the button that reads the
@@ -381,12 +391,13 @@ fn parse_search(v: &Value) -> Search {
 
 fn search_js(target: &Target) -> String {
     format!(
-        "function() {{ {desc} {by} return __bsByName({t}, {r}, {p}); }}",
+        "function() {{ {desc} {by} return __bsByName({t}, {r}, {p}, {c}); }}",
         desc = crate::server::DESCRIBE_JS,
         by = BY_NAME_JS.replace("@@KEY@@", TEXT_PICK),
         t = serde_json::to_string(&target.name).unwrap_or_default(),
         r = serde_json::to_string(&target.role).unwrap_or_default(),
         p = target.prefix,
+        c = target.controls_only,
     )
 }
 
@@ -496,6 +507,7 @@ mod tests {
             role: role.map(String::from),
             name: name.to_string(),
             prefix: false,
+            controls_only: false,
         })
     }
 

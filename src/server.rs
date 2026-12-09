@@ -3894,13 +3894,14 @@ async fn main_world_eval(page: &Page, function_declaration: &str) -> Result<Valu
 /// 2. A take_snapshot line (`menuitem "Delete Row"`) finds the one shown
 ///    element with that name (`src/text_target.rs`).
 /// 3. Anything else is used as a CSS selector, as-is.
-/// 4. Automatic fallback: if that selector matches nothing within
-///    `timeout_ms` and a TypeSafe API key is configured, the same string is
-///    retried as a plain-language goal via Jev — so `selector: "the login
-///    button"` works with no special syntax. The fallback only fires after
-///    the wait expires (an element that merely loads slowly is still found
-///    as CSS), and it fails closed: on low confidence or any Jev problem the
-///    error names both attempts rather than guessing.
+/// 4. Fallback: words that match nothing as CSS are first looked for as an
+///    element's exact name, as in route 2, with no model. Failing that, and
+///    with a TypeSafe API key configured, they go to Jev as a goal, so
+///    `selector: "the login button"` works with no special syntax, on the
+///    page once it has settled. It fails closed: on low confidence, a pick
+///    whose label is a near miss of the words ("Archive all" for
+///    "Archive", see [`jev::fallback_refusal`]) or any Jev problem, the
+///    error names what was tried rather than guessing.
 ///
 /// Returns the CSS selector to act on and, when Jev picked the element, a
 /// note for the confirmation text naming what was chosen.
@@ -3951,31 +3952,72 @@ async fn resolve_and_wait_for(
     // of waiting out the timeout.
     let prose = looks_like_prose(selector);
     let css_wait = if prose { 0 } else { timeout_ms };
-    if let Err(css_err) = wait_for_selector(page, selector, css_wait).await {
-        if !jev::available() {
-            if prose {
-                bail!(
-                    "{css_err}; to find an element by its name or text, quote it as take_snapshot \
-                     shows it: \"{}\", or with its role, button \"{}\"",
-                    selector.trim(),
-                    selector.trim()
-                );
-            }
-            return Err(css_err);
-        }
-        let res = match jev::resolve_fallback(page, &with_purpose(selector), by_group).await {
-            Ok(res) => res,
-            // Keep the CSS timeout visible: it explains why Jev was tried.
-            Err(jev_err) => bail!("{css_err}; jev fallback: {jev_err}"),
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let left = || {
+        deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis() as u64
+    };
+    let Err(css_err) = wait_for_selector(page, selector, css_wait).await else {
+        return Ok((selector.to_string(), None));
+    };
+    // Words that are some control's whole name or text need no model: the
+    // one shown element with that name is used, waiting for it as for a
+    // quoted name. Several showing is ambiguous whoever picks.
+    let mut unnamed = None;
+    if could_be_name(selector) {
+        let words = crate::text_target::Target {
+            role: None,
+            name: selector.trim().to_string(),
+            prefix: false,
+            controls_only: true,
         };
-        wait_for_selector(page, &res.css, timeout_ms).await?;
-        let note = format!(
-            "{} (jev fallback for \"{selector}\", confidence {:.2}, {} offered)",
-            res.description, res.confidence, res.offered
-        );
-        return Ok((res.css, Some(note)));
+        match crate::text_target::find(page, &words, left()).await? {
+            crate::text_target::Found::One(css, desc) => {
+                return Ok((css, Some(format!("{desc} (by its exact name, no Jev)"))));
+            }
+            crate::text_target::Found::Many(why) => bail!("{css_err}; {why}"),
+            crate::text_target::Found::None(why) => unnamed = Some(why),
+        }
     }
-    Ok((selector.to_string(), None))
+    if !jev::available() {
+        if let Some(why) = unnamed {
+            bail!("{css_err}; {why}");
+        }
+        return Err(css_err);
+    }
+    // Jev on the page as it is once it has settled (or the time is up),
+    // asked again while the page offers nothing to pick and time is left.
+    let res = loop {
+        match jev::resolve_fallback(page, &with_purpose(selector), by_group).await {
+            Ok(res) => break res,
+            Err(e) if e.is::<jev::EmptyPage>() && left() > 0 => {
+                tokio::time::sleep(Duration::from_millis(250.min(left()))).await;
+            }
+            // Keep the CSS miss visible: it explains why Jev was tried.
+            Err(jev_err) => bail!("{css_err}; jev fallback: {jev_err}"),
+        }
+    };
+    if let Some(why) = jev::fallback_refusal(selector.trim(), &res.description, res.confidence) {
+        bail!("{why}");
+    }
+    wait_for_selector(page, &res.css, left()).await?;
+    let note = format!(
+        "{} (jev fallback for \"{selector}\", confidence {:.2}, {} offered)",
+        res.description, res.confidence, res.offered
+    );
+    Ok((res.css, Some(note)))
+}
+
+/// Whether a selector that matched nothing as CSS could be an element's
+/// name or text: no CSS punctuation, so it is words ("Delete Row", "Menu").
+fn could_be_name(selector: &str) -> bool {
+    let s = selector.trim();
+    !s.is_empty()
+        && s.len() <= 200
+        && !s.contains([
+            '#', '.', '[', ']', ':', '>', '+', '~', '*', '=', '(', ')', '"', '\'',
+        ])
 }
 
 /// Whether a selector is plain words rather than CSS. A CSS type selector

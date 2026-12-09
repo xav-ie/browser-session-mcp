@@ -5,17 +5,21 @@
 // cases.mjs is a page with a trap and a ground truth; each method runs on a
 // fresh load, and the page logs what was hit.
 //
-//   CHROME_BIN=/path/to/chrome [TYPESAFE_API_KEY=...] node tests/text-eval/run.mjs [--json | --check]
+//   CHROME_BIN=/path/to/chrome [TYPESAFE_API_KEY=... [JEV_RECORD=1]] node tests/text-eval/run.mjs [--json | --check]
 //
-// Without a key the Jev column is not measured. --check runs only the name
-// selectors and exits 1 when one misses its ground truth (the VM test runs
-// it). MCP_BIN: see tests/mcp.mjs.
+// Plain words that reach Jev replay answers recorded in jev-answers.json
+// without a key, record them with JEV_RECORD=1 and a key, and ask Jev live
+// with only a key. --check runs name selectors and plain words, exits 1 when
+// one misses its ground truth, and skips words with no recorded answer (the
+// VM test runs it). MCP_BIN: see tests/mcp.mjs.
 import { spawn } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { connect } from "../mcp.mjs";
+import { startJevStandIn } from "../scenarios/jev-answers.mjs";
 import { CASES, PAGES, agentJs, head } from "./cases.mjs";
 
 const byId = Object.fromEntries(CASES.map((c) => [c.id, c]));
@@ -47,9 +51,24 @@ if (!process.env.BROWSER_URL) {
   }
 }
 
+// Jev: recorded answers (jev-answers.json) without a key, recorded with
+// JEV_RECORD, asked live with only a key. See tests/scenarios/jev-answers.mjs.
+const RECORD_CMD = "TYPESAFE_API_KEY=... JEV_RECORD=1 CHROME_BIN=... MCP_BIN=... node tests/text-eval/run.mjs";
+const recording = !!(process.env.TYPESAFE_API_KEY && process.env.JEV_RECORD);
+const jev = recording || !process.env.TYPESAFE_API_KEY
+  ? await startJevStandIn({
+      record: recording,
+      file: path.join(path.dirname(fileURLToPath(import.meta.url)), "jev-answers.json"),
+      recordWith: RECORD_CMD,
+      normalize: (s) => s.split(SITE).join("SITE").split(new URL(SITE).host).join("SITE_HOST"),
+    })
+  : null;
+if (jev) {
+  process.env.JEV_BASE_URL = jev.url;
+  process.env.TYPESAFE_API_KEY ||= "recorded-answers";
+}
 const mcp = await connect();
 const { sessionId } = await mcp.call("open_browser_session", {});
-const jevOn = !!process.env.TYPESAFE_API_KEY;
 const short = (s) => String(s).replace(/\s+/g, " ").slice(0, 300);
 
 async function attempt(c, method) {
@@ -59,7 +78,7 @@ async function attempt(c, method) {
     if (!sel) return { outcome: "n/a" };
     args = { selector: sel };
   } else if (method === "words") {
-    if (!jevOn) return { outcome: "not measured" };
+    if (jev) jev.scenario = c.id;
     args = { selector: c.words };
   } else if (method === "name") {
     args = { selector: c.name };
@@ -87,23 +106,31 @@ async function attempt(c, method) {
   else if (hits.length === 1 && hits[0] === c.truth) outcome = "ok";
   else if (hits.length) outcome = `WRONG (${hits.join(",")})`;
   else outcome = isError ? "error" : "no effect";
+  if (isError && /no recorded Jev answer/.test(msg)) outcome = "needs recording";
   return { outcome, ms, msg: short(msg) };
 }
 
 const check = process.argv.includes("--check");
 const json = process.argv.includes("--json");
-const METHODS = check ? ["name"] : ["cssSnap", "css", "words", "name", "js"];
+const METHODS = check ? ["name", "words"] : ["cssSnap", "css", "words", "name", "js"];
 const rows = [];
 let failed = 0;
+let unrecorded = 0;
 for (const c of CASES) {
   const row = { id: c.id, truth: c.truth };
   for (const m of METHODS) row[m] = await attempt(c, m);
   rows.push(row);
   if (check) {
-    const r = row.name;
-    const ok = r.outcome.startsWith("ok") || (c.knownIssue && r.outcome === "error");
-    if (!ok) failed++;
-    console.log(`${ok ? "✓" : "✗"} ${c.id.padEnd(22)} ${r.outcome.padEnd(14)} ${r.ms} ms  ${ok ? "" : r.msg}`);
+    // Plain words that reach Jev count once their answers are recorded.
+    for (const m of METHODS) {
+      const r = row[m];
+      const skip = r.outcome === "needs recording";
+      const ok = skip || r.outcome.startsWith("ok") || (c.knownIssue && r.outcome === "error");
+      if (skip) unrecorded++;
+      if (!ok) failed++;
+      const mark = skip ? "-" : ok ? "✓" : "✗";
+      console.log(`${mark} ${c.id.padEnd(22)} ${m.padEnd(6)} ${r.outcome.padEnd(16)} ${r.ms} ms  ${ok ? "" : r.msg}`);
+    }
   } else if (!json) {
     console.log(`\n## ${c.id} (truth: ${c.truth}) ${c.about}`);
     for (const m of METHODS) {
@@ -156,6 +183,10 @@ if (check) {
   }
 }
 if (json) console.log(JSON.stringify(rows, null, 1));
+if (unrecorded) console.log(`\n${unrecorded} plain-words click(s) need Jev answers recorded: ${RECORD_CMD}`);
+// Saved even when a case failed: a wrong pick is what the eval measures.
+if (recording) console.log(`Saved ${jev.save(false)} Jev answers to tests/text-eval/jev-answers.json.`);
+jev?.close();
 mcp.close();
 chrome?.kill();
 server.close();
