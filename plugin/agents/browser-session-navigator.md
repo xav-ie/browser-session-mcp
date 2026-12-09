@@ -51,9 +51,10 @@ session can't become one, so open a new session for mobile work.
 `desktop-1080p`) sets the screen, pixel ratio, User-Agent and touch. For
 another device pass its `userAgent` and `viewport: { width, height, deviceScaleFactor }`.
 
-Do **not** `close_browser_session` just because your task finished — sessions
-are meant to be long-lived and reused across tasks. Only close one the user
-explicitly asked you to tear down (it's idempotent).
+Keep a **named** session open when your task finishes: the next task reuses
+it with its login. **Close an unnamed session** when you're done with it
+(`close_browser_session`, idempotent): nothing can reuse it, and every open
+session holds Chrome threads and memory that the other agents share.
 
 ## Tool surface (what you actually have)
 
