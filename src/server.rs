@@ -3887,12 +3887,14 @@ async fn main_world_eval(page: &Page, function_declaration: &str) -> Result<Valu
 }
 
 /// Resolve a `selector` argument to a CSS selector and wait up to
-/// `timeout_ms` for the element to appear. Three routes:
+/// `timeout_ms` for the element to appear. Four routes:
 ///
 /// 1. A `jev:` prefix goes straight to the Jev decision model (`src/jev.rs`),
 ///    which picks one of the page's interactive elements for the goal.
-/// 2. Anything else is used as a CSS selector, as-is.
-/// 3. Automatic fallback: if that selector matches nothing within
+/// 2. A take_snapshot line (`menuitem "Delete Row"`) finds the one shown
+///    element with that name (`src/text_target.rs`).
+/// 3. Anything else is used as a CSS selector, as-is.
+/// 4. Automatic fallback: if that selector matches nothing within
 ///    `timeout_ms` and a TypeSafe API key is configured, the same string is
 ///    retried as a plain-language goal via Jev — so `selector: "the login
 ///    button"` works with no special syntax. The fallback only fires after
@@ -3940,16 +3942,25 @@ async fn resolve_and_wait_for(
         );
         return Ok((res.css, Some(note)));
     }
+    if let Some(target) = crate::text_target::parse(selector) {
+        let (css, desc) = crate::text_target::resolve(page, &target, timeout_ms).await?;
+        return Ok((css, Some(desc)));
+    }
     check_selector(selector)?;
     // Prose can never match as CSS, so it gets one immediate check instead
-    // of waiting out the timeout before Jev is asked.
-    let css_wait = if jev::available() && looks_like_prose(selector) {
-        0
-    } else {
-        timeout_ms
-    };
+    // of waiting out the timeout.
+    let prose = looks_like_prose(selector);
+    let css_wait = if prose { 0 } else { timeout_ms };
     if let Err(css_err) = wait_for_selector(page, selector, css_wait).await {
         if !jev::available() {
+            if prose {
+                bail!(
+                    "{css_err}; to find an element by its name or text, quote it as take_snapshot \
+                     shows it: \"{}\", or with its role, button \"{}\"",
+                    selector.trim(),
+                    selector.trim()
+                );
+            }
             return Err(css_err);
         }
         let res = match jev::resolve_fallback(page, &with_purpose(selector), by_group).await {
@@ -5939,7 +5950,7 @@ struct Hit {
     alt: Option<(f64, f64)>,
 }
 
-const DESCRIBE_JS: &str = concat!(
+pub(crate) const DESCRIBE_JS: &str = concat!(
     icon_hint_js!(),
     r#"var __bsDesc = function(el) {
   if (!el || !el.tagName) return 'nothing';
@@ -7052,6 +7063,30 @@ async fn wait_for_selector_state(
     state: SelectorState,
     timeout_ms: u64,
 ) -> Result<()> {
+    if let Some(target) = crate::text_target::parse(selector) {
+        let found = wait_until(
+            || async {
+                let (shown, all) = crate::text_target::count(page, &target).await?;
+                Ok(match state {
+                    SelectorState::Attached => all > 0,
+                    SelectorState::Visible => shown > 0,
+                    SelectorState::Hidden => shown == 0,
+                })
+            },
+            timeout_ms,
+        )
+        .await;
+        return found.map_err(|_| {
+            anyhow!(
+                "timed out after {timeout_ms}ms waiting for {target} to be {}",
+                match state {
+                    SelectorState::Attached => "on the page",
+                    SelectorState::Visible => "showing",
+                    SelectorState::Hidden => "gone or hidden",
+                }
+            )
+        });
+    }
     check_selector(selector)?;
     if state == SelectorState::Attached {
         return wait_for_selector(page, selector, timeout_ms).await;
@@ -7267,15 +7302,17 @@ impl Settle {
 /// Requests a tab has in flight, tracked from Chrome's network events from
 /// when it was made: resource timing only lists a request once it finishes,
 /// so it can't tell a page waiting on a slow call from one that's done.
-struct InFlight {
+pub(crate) struct InFlight {
     /// Each open request's start, by request id.
     open: Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>>,
     last_start: Arc<std::sync::Mutex<tokio::time::Instant>>,
+    /// When watching began: `last_start` until a request starts.
+    born: tokio::time::Instant,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl InFlight {
-    async fn watch(page: &Page) -> Result<Self> {
+    pub(crate) async fn watch(page: &Page) -> Result<Self> {
         use chromiumoxide::cdp::browser_protocol::network::{
             EnableParams, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
         };
@@ -7284,7 +7321,8 @@ impl InFlight {
             .context("Network.enable")?;
         let open: Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>> =
             Default::default();
-        let last_start = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
+        let born = tokio::time::Instant::now();
+        let last_start = Arc::new(std::sync::Mutex::new(born));
         let mut tasks = Vec::new();
         let mut sent = page.event_listener::<EventRequestWillBeSent>().await?;
         let (o, l) = (open.clone(), last_start.clone());
@@ -7316,8 +7354,29 @@ impl InFlight {
         Ok(Self {
             open,
             last_start,
+            born,
             tasks,
         })
+    }
+
+    /// Whether, now, none younger than [`LONG_REQUEST_MS`] is open and none
+    /// has started for `ms` (or at all since watching began: what came
+    /// before is the page's own record to give).
+    pub(crate) fn quiet_for(&self, ms: u64) -> bool {
+        let now = tokio::time::Instant::now();
+        let last = *self.last_start.lock().expect("unpoisoned");
+        let quiet = if last == self.born {
+            Duration::MAX
+        } else {
+            now - last
+        };
+        let busy = self
+            .open
+            .lock()
+            .expect("unpoisoned")
+            .values()
+            .any(|&t| now - t < Duration::from_millis(LONG_REQUEST_MS));
+        !busy && quiet >= Duration::from_millis(ms)
     }
 
     /// Wait until no request has started for [`NETWORK_QUIET_MS`] and none
@@ -7456,7 +7515,7 @@ fn tool_defs() -> Vec<Tool> {
         (
             "properties",
             json!({
-                "selector": { "type": "string", "description": "CSS selector to wait for." },
+                "selector": { "type": "string", "description": "CSS selector to wait for, or a take_snapshot line as for click." },
                 "state": { "type": "string", "enum": ["attached", "visible", "hidden"], "description": "With selector: attached (default) waits for a match, visible for one that shows, hidden for none showing (a spinner gone)." },
                 "text": { "type": "string", "description": "Text to wait for in the page (case-sensitive)." },
                 "networkIdle": { "type": "boolean", "description": "Wait until the requests the action started go quiet." },
@@ -7870,7 +7929,7 @@ fn tool_defs() -> Vec<Tool> {
                     (
                         "selector",
                         &str_t,
-                        "CSS selector of the element to click; the first match is used. Or describe the element in plain words — `jev:<goal>` (e.g. `jev: the login button`) goes straight to the Jev decision model, and when TYPESAFE_API_KEY is set a selector that matches nothing as CSS is retried as such a description.",
+                        "A line of take_snapshot naming the element, pasted as is (`menuitem \"Delete Row\"`, or just the quoted name `\"Checkout\"`): the one shown element with that name or text, case and spacing ignored; it fails listing the matches when several show, and naming near misses when none does. Or a CSS selector; the first match is used. Or describe the element in plain words — `jev:<goal>` (e.g. `jev: the login button`) goes straight to the Jev decision model, and when TYPESAFE_API_KEY is set a selector that matches nothing as CSS is retried as such a description.",
                     ),
                     (
                         "x",
@@ -7996,7 +8055,7 @@ fn tool_defs() -> Vec<Tool> {
                     (
                         "selector",
                         &str_t,
-                        "CSS selector of the input, textarea or editable element. Or describe it in plain words — `jev:<goal>` (e.g. `jev: the email field`) goes straight to the Jev decision model, and when TYPESAFE_API_KEY is set a selector that matches nothing as CSS is retried as such a description.",
+                        "The field's take_snapshot line (`textbox \"Email\"`), as for click; or a CSS selector of the input, textarea or editable element. Or describe it in plain words — `jev:<goal>` (e.g. `jev: the email field`) goes straight to the Jev decision model, and when TYPESAFE_API_KEY is set a selector that matches nothing as CSS is retried as such a description.",
                     ),
                     ("text", &str_t, "The text to type."),
                     (
@@ -8180,7 +8239,11 @@ fn tool_defs() -> Vec<Tool> {
             object_schema(
                 &[
                     session_id,
-                    ("selector", &str_t, "CSS selector to wait for."),
+                    (
+                        "selector",
+                        &str_t,
+                        "CSS selector to wait for, or a take_snapshot line (`button \"Continue\"`) as for click.",
+                    ),
                     (
                         "state",
                         &obj(&[

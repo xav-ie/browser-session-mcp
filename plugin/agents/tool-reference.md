@@ -148,7 +148,7 @@ Read only the parts of the session's active tab that help answer a question, ins
 Click in the session's active tab with real CDP mouse input (trusted events — fires handlers reliably and grants user activation, so it can open popups/new tabs that a JS click can't).
 
 - `sessionId` (string): The id returned by open_browser_session.
-- `selector` (string): CSS selector of the element to click; the first match is used.
+- `selector` (string): A line of take_snapshot naming the element, pasted as is (`menuitem "Delete Row"`, or just the quoted name `"Checkout"`): the one shown element with that name or text, case and spacing ignored; it fails listing the matches when several show, and naming near misses when none does.
 - `timeout` (integer): Milliseconds to wait for `selector` to appear.
 - `waitFor` (object): What to wait for once the action is done, instead of a fixed pause: { text }, { selector, state }, { networkIdle: true }, { download: true }, or several, e.g. { text: "Added to cart" } or { selector: ".spinner", state: "hidden" }.
 - `x` (number): Horizontal viewport coordinate in CSS pixels, used with `y` when no selector is given.
@@ -190,7 +190,7 @@ Swipe a finger across the session's active tab with real CDP touch input (touchs
 
 Type text into the first element matching a CSS selector in the session's active tab: waits up to `timeout` for it, clicks it to focus, then sends real key events for each character, so the page's input handlers fire.
 
-- `selector` (string): CSS selector of the input, textarea or editable element.
+- `selector` (string): The field's take_snapshot line (`textbox "Email"`), as for click; or a CSS selector of the input, textarea or editable element.
 - `sessionId` (string): The id returned by open_browser_session.
 - `text` (string): The text to type.
 - `clear` (boolean): Empty the field's current value before typing.
@@ -267,7 +267,7 @@ Wait until a CSS selector matches an element, a text string appears in the page'
 - `expression` (string): JavaScript to poll until its value is truthy, run like evaluate (e.g. `window.dataLayer.length > 3`).
 - `frame` (string): With `expression`: run it in the frame whose URL contains this (as evaluate's `frame`).
 - `ms` (integer): With no selector, text or expression: just wait this many milliseconds (at most 25000), for hosts without timers.
-- `selector` (string): CSS selector to wait for.
+- `selector` (string): CSS selector to wait for, or a take_snapshot line (`button "Continue"`) as for click.
 - `state` ("attached" | "visible" | "hidden"): With `selector`: `attached` (default) waits for a match, `visible` for one that shows, `hidden` until none shows (a spinner or dialog gone).
 - `text` (string): Text to wait for in document.body.innerText; case-sensitive substring match.
 - `timeout` (integer): Milliseconds to wait before failing.
