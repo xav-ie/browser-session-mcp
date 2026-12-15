@@ -3370,11 +3370,69 @@ fn check_args(tool: &str, args: &JsonObject) -> Result<()> {
 
 fn check_props(tool: &str, path: &str, props: &JsonObject, args: &JsonObject) -> Result<()> {
     for (key, value) in args {
-        if let Some(Value::Object(schema)) = props.get(key) {
-            check_value(tool, &format!("{path}{key}"), schema, value)?;
+        match props.get(key) {
+            Some(Value::Object(schema)) => check_value(tool, &format!("{path}{key}"), schema, value)?,
+            Some(_) => {}
+            // `_`-prefixed keys are host metadata, not arguments.
+            None if key.starts_with('_') => {}
+            // A misspelled option would otherwise do nothing, silently.
+            None => {
+                let hint = match closest_name(key, props.keys()) {
+                    Some(name) => format!("did you mean `{path}{name}`? "),
+                    None => String::new(),
+                };
+                let mut names: Vec<&str> = props.keys().map(String::as_str).collect();
+                names.sort_unstable();
+                bail!(
+                    "{tool} has no parameter `{path}{key}`; {hint}its parameters{} are {}.",
+                    if path.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" in `{}`", path.trim_end_matches('.'))
+                    },
+                    names.join(", ")
+                );
+            }
         }
     }
     Ok(())
+}
+
+/// The name in `names` that `key` most likely misspells: one that `key`
+/// starts with or that starts with `key` (`timeoutMs` for `timeout`), or
+/// one a few edits away, ignoring case.
+fn closest_name<'a>(key: &str, names: impl Iterator<Item = &'a String>) -> Option<&'a str> {
+    let k = key.to_lowercase();
+    let mut best: Option<(usize, &str)> = None;
+    for name in names {
+        let n = name.to_lowercase();
+        let d = if k.starts_with(&n) || n.starts_with(&k) {
+            1
+        } else {
+            edit_distance(&k, &n)
+        };
+        let limit = (n.len().max(k.len()) / 3).max(2);
+        if d <= limit && best.is_none_or(|(b, _)| d < b) {
+            best = Some((d, name.as_str()));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+/// Levenshtein distance between two short strings.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
 }
 
 fn check_value(tool: &str, path: &str, schema: &JsonObject, value: &Value) -> Result<()> {
@@ -3954,6 +4012,11 @@ async fn resolve_and_wait_for(
         }
         let res = match jev::resolve_fallback(page, &with_purpose(selector), by_group).await {
             Ok(res) => res,
+            // Plain words were never meant as CSS, so the CSS error would
+            // only mislead ("fix its syntax"); say what the words found.
+            Err(jev_err) if looks_like_prose(selector) => {
+                bail!("nothing matches \"{selector}\" as plain words: {jev_err}")
+            }
             // Keep the CSS timeout visible: it explains why Jev was tried.
             Err(jev_err) => bail!("{css_err}; jev fallback: {jev_err}"),
         };
@@ -6907,7 +6970,6 @@ const MISSING_JS: &str = r#"function() {
   var count = function(s) { try { return document.querySelectorAll(s).length; } catch (e) { return 0; } };
   if (/^chrome-error:/.test(location.href)) return "the tab shows Chrome's error page, so the last navigate failed; navigate again";
   if (document.readyState !== 'complete') out.push('the page is still loading');
-  else if (!document.body || document.body.querySelectorAll('*').length < 5) out.push('the page is nearly empty (it may not have rendered yet)');
   // The selector's compounds, split at combinators outside brackets and quotes.
   var toks = [], cur = '', depth = 0, q = '';
   for (var i = 0; i < sel.length; i++) {
@@ -8648,6 +8710,30 @@ mod tests {
 
     fn arg_error(tool: &str, v: Value) -> String {
         format!("{:#}", check_args(tool, &args(v)).expect_err("refused"))
+    }
+
+    #[test]
+    fn unknown_args_are_refused_with_the_likely_name() {
+        let e = arg_error(
+            "wait_for",
+            json!({ "sessionId": "s", "selector": "#go", "timeoutMs": 500 }),
+        );
+        assert!(e.contains("no parameter `timeoutMs`"), "{e}");
+        assert!(e.contains("did you mean `timeout`?"), "{e}");
+        let e = arg_error("click", json!({ "sessionId": "s", "selectr": "#go" }));
+        assert!(e.contains("did you mean `selector`?"), "{e}");
+        let e = arg_error(
+            "click",
+            json!({ "sessionId": "s", "selector": "#go", "waitFor": { "txt": "Done" } }),
+        );
+        assert!(e.contains("`waitFor.txt`"), "{e}");
+        assert!(e.contains("did you mean `waitFor.text`?"), "{e}");
+        let e = arg_error("click", json!({ "sessionId": "s", "zzzzzz": 1 }));
+        assert!(!e.contains("did you mean"), "{e}");
+        assert!(e.contains("its parameters are"), "{e}");
+        // Host metadata passes.
+        check_args("click", &args(json!({ "sessionId": "s", "selector": "#go", "_meta": {} })))
+            .expect("allowed");
     }
 
     #[test]
