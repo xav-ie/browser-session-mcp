@@ -729,6 +729,8 @@ check "read: a short page comes back whole" "$(call navigate "$(printf '{"sessio
 check "read: whole, without Jev" "$(call read "$(printf '{"sessionId":"%s","question":"anything"}' "$SID")")" '"filtered":false'
 
 # ---- what actions report, waits, screenshots, names, devices, shadow DOM --
+check "errors: a refused connection says what to do" "$(call navigate "$(printf '{"sessionId":"%s","url":"http://127.0.0.1:59999/"}' "$SID")")" "isn't running"
+check "errors: a URL with no scheme is refused" "$(call navigate "$(printf '{"sessionId":"%s","url":"example.com"}' "$SID")")" 'pass https://example.com'
 COVER_URL="data:text/html,<title>cover</title><button id=under>Under</button><input id=f><div id=veil style='position:fixed;inset:0;background:rgba(0,0,0,.3)'>Join%20our%20newsletter</div>"
 check "report: navigate to a covered button" "$(call navigate "$(printf '{"sessionId":"%s","url":"%s"}' "$SID" "$COVER_URL")")" 'Navigated to'
 check "report: wire the button" "$(call evaluate "$(printf '{"sessionId":"%s","expression":"(() => { document.getElementById(%s).addEventListener(%s, () => { document.title = %s }); return 1 })()"}' "$SID" "'under'" "'click'" "'clicked'")")" '"result":1'
@@ -741,6 +743,12 @@ check "report: click names the focused element" "$REPORT" '"focused":"button#und
 check "report: the click landed" "$(call evaluate "$(printf '{"sessionId":"%s","expression":"document.title"}' "$SID")")" '"clicked"'
 check "report: a click off the screen fails" "$(call click "$(printf '{"sessionId":"%s","x":5000,"y":10}' "$SID")")" 'outside the screen'
 check "report: press_key names where focus went" "$(call press_key "$(printf '{"sessionId":"%s","key":"Tab"}' "$SID")")" '"focused":"input#f"'
+check "errors: an object selector is refused" "$(call click "$(printf '{"sessionId":"%s","selector":{"css":"#under"}}' "$SID")")" 'must be a CSS selector string'
+check "errors: XPath is refused" "$(call click "$(printf '{"sessionId":"%s","selector":"//button"}' "$SID")")" 'looks like XPath'
+check "errors: invalid CSS fails at once" "$(call wait_for "$(printf '{"sessionId":"%s","selector":"button[name=a b]"}' "$SID")")" "isn't valid CSS"
+check "errors: a missed wait names the part that matches" "$(call wait_for "$(printf '{"sessionId":"%s","selector":"#under .gone","timeout":300}' "$SID")")" '`#under` matches 1 element'
+check "errors: a missed wait names a similar id" "$(call wait_for "$(printf '{"sessionId":"%s","selector":"#unde","timeout":300}' "$SID")")" 'similar on the page: #under'
+check "errors: a missed text wait notes other capitals" "$(call wait_for "$(printf '{"sessionId":"%s","text":"under","timeout":300}' "$SID")")" 'other capitals'
 check "wait_for: a plain pause" "$(call wait_for "$(printf '{"sessionId":"%s","ms":50}' "$SID")")" 'Waited 50ms'
 check "wait_for: until an expression is truthy" "$(call wait_for "$(printf '{"sessionId":"%s","expression":"document.title.length"}' "$SID")")" 'became 7'
 check "wait_for: an expression that stays false times out" "$(call wait_for "$(printf '{"sessionId":"%s","expression":"window.never","timeout":300}' "$SID")")" 'to be truthy'

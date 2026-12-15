@@ -226,8 +226,8 @@ first if the page is still loading. The loop:
 3. Otherwise derive a **stable, specific CSS selector** — prefer `#id`,
    `[name="…"]`, `[aria-label="…"]`, `[data-testid="…"]`, `[type="…"]`, or a
    role/text-anchored path. Avoid brittle long descendant chains and
-   nth-child-only selectors. (If it matches nothing, Jev gets a chance to
-   rescue it automatically.)
+   nth-child-only selectors. XPath isn't supported, and is refused at once.
+   (If it matches nothing, Jev gets a chance to rescue it automatically.)
 4. If a selector is genuinely ambiguous or unavailable, use `evaluate` to query
    the DOM (`document.querySelectorAll`, text matching) and act on the result.
    CSS selectors and plain language both reach into open shadow roots (web
@@ -327,6 +327,17 @@ swallowing clicks, ask the person to dismiss it in the takeover view.
   individual calls.
 - **Reach for logs when something breaks** — `list_console_messages` /
   `list_network_requests` for the failing visit beat guessing.
+- **Page code goes in `evaluate`, not in your host's code.** If your host runs
+  your tool calls from a script (a code sandbox, as Executor does), that
+  script isn't the page and often isn't a browser: `fetch`, `setTimeout`,
+  `btoa`, `document` and `window` may not exist there. Write page work inside
+  `evaluate`'s `expression`, which runs in the page; pause with
+  `wait_for({ ms })`. Pass arguments as plain values: `selector` is a string,
+  so an object, or one turned into the text `[object Object]`, is refused.
+- **Read the error before retrying.** Errors say what was found instead (the
+  part of a selector that matches, a similar id, an element present but
+  hidden or covered, the page still loading or on Chrome's error page) and
+  what to change; repeating the same call rarely helps.
 - **Be economical.** Batch your reasoning, execute actions sequentially with a
   single confirming snapshot, and don't re-screenshot when a snapshot suffices.
 
