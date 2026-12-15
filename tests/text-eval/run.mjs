@@ -101,7 +101,7 @@ for (const c of CASES) {
   rows.push(row);
   if (check) {
     const r = row.name;
-    const ok = r.outcome.startsWith("ok") || (c.knownIssue && r.outcome === "error");
+    const ok = r.outcome.startsWith("ok");
     if (!ok) failed++;
     console.log(`${ok ? "✓" : "✗"} ${c.id.padEnd(22)} ${r.outcome.padEnd(14)} ${r.ms} ms  ${ok ? "" : r.msg}`);
   } else if (!json) {

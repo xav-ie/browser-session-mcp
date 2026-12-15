@@ -11,7 +11,6 @@
 //   name:  a name selector, as take_snapshot shows the element.
 //   js:    the evaluate snippet agents wrote: first element whose text is
 //          the words, then .click().
-// `knownIssue` marks a case every selector fails for a reason of its own.
 export const head = `<!doctype html><meta charset="utf-8"><script>window.__log=[];function hit(id){(window.top.__log||window.__log).push(id)}</script><style>body{font:15px sans-serif;margin:20px}button{margin:4px}</style>`;
 const gif = "data:image/gif;base64,R0lGODlhAQABAAAAACw=";
 
@@ -134,13 +133,11 @@ export const CASES = [
     about: "A virtualized list: the target row is rendered (overscan) but scrolled out of its box",
     html: `<title>Contacts</title><div id="vp" style="height:300px;overflow:auto;border:1px solid #999;position:relative"><div id="sp" style="height:32000px;position:relative"></div></div>
 <script>const vp=document.getElementById('vp'),sp=document.getElementById('sp');
-const rows=new Map();function render(){const f=Math.floor(vp.scrollTop/32),lo=Math.max(0,f-2),hi=Math.min(1000,f+14);for(const [i,b] of rows)if(i<lo||i>=hi){b.remove();rows.delete(i);}for(let i=lo;i<hi;i++){if(rows.has(i))continue;const b=document.createElement('div');b.setAttribute('role','button');b.tabIndex=0;b.style.cssText='position:absolute;top:'+(i*32)+'px;height:30px;left:0;right:0';b.textContent='Contact '+(i+1);b.onclick=()=>hit('c'+(i+1));sp.appendChild(b);rows.set(i,b);}}
+const rows=new Map();function render(){const f=Math.floor(vp.scrollTop/32),lo=Math.max(0,f-2),hi=Math.min(1000,f+14);for(const [i,b] of rows)if(i<lo||i>=hi){b.remove();rows.delete(i);}for(let i=lo;i<hi;i++){if(rows.has(i))continue;const b=document.createElement('div');b.setAttribute('role','button');b.tabIndex=0;b.dataset.row=i+1;b.style.cssText='position:absolute;top:'+(i*32)+'px;height:30px;left:0;right:0';b.textContent='Contact '+(i+1);b.onclick=()=>hit('c'+(i+1));sp.appendChild(b);rows.set(i,b);}}
 vp.addEventListener('scroll',render);render();</script>`,
     truth: "c13",
-    // Clicks refuse a target below the fold of a scrolling box, whatever
-    // the selector: CSS fails here too.
-    knownIssue: "scrolling box",
-    css: "#sp > div:nth-child(13)",
+    // Scrolling re-renders the rows, so CSS names the row by its data.
+    css: '#sp > [data-row="13"]',
     cssFromSnapshot: null,
     words: "Contact 13",
     name: '"Contact 13"',
@@ -161,7 +158,6 @@ vp.addEventListener('scroll',render);render();</script>`,
     about: "Control for the list cases: a plain scrolling box of 30 rows, Row 20 below its fold",
     html: `<title>Rows</title><div id=vp style="height:300px;overflow:auto;border:1px solid">${Array.from({ length: 30 }, (_, i) => `<div role=button style="height:30px" onclick="hit('r${i + 1}')">Row ${i + 1}</div>`).join("")}</div>`,
     truth: "r20",
-    knownIssue: "scrolling box",
     css: "#vp > :nth-child(20)",
     cssFromSnapshot: null,
     words: "Row 20",
