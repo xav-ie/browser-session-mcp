@@ -4043,6 +4043,8 @@ async fn resolve_and_wait_for(
             crate::text_target::Found::One(css, desc) => {
                 return Ok((css, Some(format!("{desc} (by its exact name, no Jev)"))));
             }
+            // Several matching is the whole story for plain words.
+            crate::text_target::Found::Many(why) if prose => bail!("{why}"),
             crate::text_target::Found::Many(why) => bail!("{}", lead(why)),
             crate::text_target::Found::None(why) => unnamed = Some(why),
         }
