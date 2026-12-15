@@ -746,6 +746,7 @@ check "report: press_key names where focus went" "$(call press_key "$(printf '{"
 check "errors: an object selector is refused" "$(call click "$(printf '{"sessionId":"%s","selector":{"css":"#under"}}' "$SID")")" 'must be a CSS selector string'
 check "errors: XPath is refused" "$(call click "$(printf '{"sessionId":"%s","selector":"//button"}' "$SID")")" 'looks like XPath'
 check "errors: invalid CSS fails at once" "$(call wait_for "$(printf '{"sessionId":"%s","selector":"button[name=a b]"}' "$SID")")" "isn't valid CSS"
+# shellcheck disable=SC2016 # the backticks are literal text in the message
 check "errors: a missed wait names the part that matches" "$(call wait_for "$(printf '{"sessionId":"%s","selector":"#under .gone","timeout":300}' "$SID")")" '`#under` matches 1 element'
 check "errors: a missed wait names a similar id" "$(call wait_for "$(printf '{"sessionId":"%s","selector":"#unde","timeout":300}' "$SID")")" 'similar on the page: #under'
 check "errors: a missed text wait notes other capitals" "$(call wait_for "$(printf '{"sessionId":"%s","text":"under","timeout":300}' "$SID")")" 'other capitals'
