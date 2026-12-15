@@ -22,12 +22,13 @@ export const FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "jev
 export const RECORD =
   "TYPESAFE_API_KEY=... JEV_RECORD=1 CHROME_BIN=... MCP_BIN=... node tests/scenarios/run.mjs";
 
-const load = () => (existsSync(FILE) ? JSON.parse(readFileSync(FILE, "utf8")) : { answers: {} });
+const load = (file) => (existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { answers: {} });
 
 // `normalize` takes out what changes between runs (the test server's port and
 // address), so the same question hashes the same everywhere.
-export async function startJevStandIn({ record, normalize = (s) => s }) {
-  const saved = load();
+// `file` and `recordWith` let another suite keep answers of its own.
+export async function startJevStandIn({ record, normalize = (s) => s, file = FILE, recordWith = RECORD }) {
+  const saved = load(file);
   const used = {};
   // Questions with no recorded answer, by the scenario that asked them.
   const missed = new Map();
@@ -55,7 +56,7 @@ export async function startJevStandIn({ record, normalize = (s) => s }) {
       // The question itself, so a run that asks something new shows what differs.
       console.error(`${scenario}: no recorded Jev answer for ${id}: ${normalize(body)}`);
       missed.set(scenario, [...(missed.get(scenario) ?? []), id]);
-      return reply(400, { error: `no recorded Jev answer for this question (${id}); record again: ${RECORD}` });
+      return reply(400, { error: `no recorded Jev answer for this question (${id}); record again: ${recordWith}` });
     }
     used[id] = saved.answers[id];
     reply(200, used[id]);
@@ -77,15 +78,15 @@ export async function startJevStandIn({ record, normalize = (s) => s }) {
       return (
         "Jev was asked questions with no recorded answer, so what these scenarios ask has changed:\n" +
         `${lines.join("\n")}\n` +
-        "Record the answers again with a key and commit tests/scenarios/jev-answers.json:\n" +
-        `  ${RECORD}`
+        `Record the answers again with a key and commit ${path.relative(process.cwd(), file)}:\n` +
+        `  ${recordWith}`
       );
     },
     // A full run keeps only the answers it used; a partial one adds to the rest.
     save(partial) {
       const answers = partial ? { ...saved.answers, ...used } : used;
       const sorted = Object.fromEntries(Object.keys(answers).sort().map((k) => [k, answers[k]]));
-      writeFileSync(FILE, `${JSON.stringify({ answers: sorted }, null, 1)}\n`);
+      writeFileSync(file, `${JSON.stringify({ answers: sorted }, null, 1)}\n`);
       return Object.keys(used).length;
     },
     close: () => server.close(),

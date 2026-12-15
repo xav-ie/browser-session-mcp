@@ -56,10 +56,15 @@ click({ sessionId, selector: "jev: the login button" })   ← straight to Jev
 type({ sessionId, selector: "the email field", text: "me@example.com" })
 ```
 
-A selector is first tried as CSS. If it matches nothing, Jev picks the
-element it describes, which also rescues a mistyped CSS selector. Real CSS
-gets the full `timeout` to appear first; plain words like "the login button"
-can never match as CSS, so they go to Jev right after one check. A `jev:`
+A selector is first tried as CSS. If it matches nothing, words that are
+exactly one shown control's name or text ("Delete Row", case and spacing
+ignored) pick that element with no Jev call, the way a quoted take_snapshot
+line does; several such elements is an error naming them. Otherwise Jev
+picks the element the words describe, which also rescues a mistyped CSS
+selector. Real CSS gets the full `timeout` to appear first; plain words like
+"the login button" can never match as CSS, so after one check they wait
+only until the page stops changing, or the `timeout`, before Jev is asked,
+and Jev is asked again while the page offers nothing to pick. A `jev:`
 prefix skips the CSS attempt. The reply names what was picked:
 
 ```
@@ -70,7 +75,18 @@ When Jev isn't sure, nothing is clicked and the tool returns an error. A
 `jev:` selector needs confidence 0.5. A CSS selector that fell back to Jev
 needs 0.85, since the caller asked for CSS and Jev will confidently pick
 something even for a target that isn't on the page (0.81 was measured on a
-nonsense goal).
+nonsense goal). Two more checks guard the fallback, since the words matched
+no name exactly:
+
+- When the words read as a name (no "the ... button"), a pick whose label
+  is a near miss of them, holding all of them and more or the other way
+  round ("Archive all" for "Archive", 0.88 was measured; "Delete" for
+  "Delete Row"), needs 0.95, and is refused outright
+  when either reads as a click that can't be undone. The error names the
+  pick, so if it is the one, its quoted name selects it.
+- A pick that reads as a click that can't be undone (the same words `act`'s
+  `confirmIrreversible` holds back: submit, pay, delete, archive and the
+  like) needs 0.9.
 
 ## act: a whole goal in one call
 
