@@ -1,4 +1,67 @@
 # Changelog
+## 0.2.4 (2026-12-18)
+
+### Features
+
+#### Selectors take a take_snapshot line
+
+Every tool that takes a `selector` now also takes an element's line from
+take_snapshot, pasted as is: `menuitem "Delete Row"`, `textbox "Email"`, or
+just the quoted name, `"Close cart drawer"`. It finds the one shown element
+whose accessible name or text is exactly that, ignoring case and spacing,
+with that role when one is given, inside open shadow roots and frames too,
+with no model involved. When several shown elements match it fails listing
+each with a CSS selector to pick one by; when none does it fails naming the
+near misses ("Archive all" for "Archive") as soon as the page has stopped
+changing, while still waiting for content that renders late. Plain words
+with no Jev key configured now fail at once, suggesting the quoted form.
+
+#### The reaper restarts a Chrome that stopped answering
+
+Each reaper sweep first opens and closes a throwaway tab. When Chrome doesn't
+answer within `HEALTH_TIMEOUT_SECS` (20 s by default), as when it runs out of
+threads and hangs instead of exiting, the reaper skips the sweep and exits 3.
+The NixOS module's `reaper.restartChromeOnHang` restarts Chrome on that exit,
+and `reaper.healthTimeoutSecs` sets the timeout. Tools whose browser wide
+calls time out now say Chrome isn't responding and needs a restart, instead
+of a bare timeout that agents retry.
+
+### Fixes
+
+#### Tool errors say what happened and what to do next
+
+Arguments are checked against each tool's schema before anything runs, so a
+selector passed as an object, a string `timeout` or a misspelled argument
+name (with a "did you mean" hint) fails at once instead of after the whole
+timeout. XPath and invalid CSS are refused up front. Missed waits name the
+part of the selector that does match, similar ids on the page, why an
+element counts as hidden, and whether the page is still loading. Chrome's
+network errors are explained, a URL without a scheme is refused, and
+`take_snapshot` with a selector such as `main` no longer fails with a DOM
+error.
+
+#### Plain-word selectors try the exact name first, wait, and refuse near misses
+
+Words that match nothing as CSS are first looked for as one shown
+control's exact name or text, with no Jev call, so `selector: "Delete Row"`
+is as sure as `"Delete Row"` quoted. Only words that name nothing go to Jev,
+on the page once it has stopped changing (or at the `timeout`), and Jev is
+asked again while the page offers nothing to pick instead of failing at
+once. When the words read as a name, a Jev pick whose label is a near
+miss of them ("Archive all" for "Archive", or "Delete" for "Delete Row")
+needs confidence 0.95 and is refused outright when it reads as a click
+that can't be undone; any other such pick needs 0.9. Archive now counts as one, for `act`'s
+`confirmIrreversible` too.
+
+#### Clicks reach elements below the fold of a scrolling box
+
+An element clipped by an `overflow: auto` box (a list, chat pane, dropdown
+or sidebar) was taken as already in view and refused as "cut off". Click,
+tap, type, hover and the like now scroll it into view inside every
+scrolling box around it, through shadow roots and same-origin frames, and
+refuse only a section that is really collapsed or a closed `<details>`,
+saying to open it first.
+
 ## 0.2.3 (2026-12-03)
 
 ### Features
