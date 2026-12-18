@@ -3371,7 +3371,9 @@ fn check_args(tool: &str, args: &JsonObject) -> Result<()> {
 fn check_props(tool: &str, path: &str, props: &JsonObject, args: &JsonObject) -> Result<()> {
     for (key, value) in args {
         match props.get(key) {
-            Some(Value::Object(schema)) => check_value(tool, &format!("{path}{key}"), schema, value)?,
+            Some(Value::Object(schema)) => {
+                check_value(tool, &format!("{path}{key}"), schema, value)?
+            }
             Some(_) => {}
             // `_`-prefixed keys are host metadata, not arguments.
             None if key.starts_with('_') => {}
@@ -4023,7 +4025,10 @@ async fn resolve_and_wait_for(
     // mislead ("fix its syntax"); lead with what the words found.
     let lead = |why: String| {
         if prose {
-            format!("nothing matches \"{}\" as plain words: {why}", selector.trim())
+            format!(
+                "nothing matches \"{}\" as plain words: {why}",
+                selector.trim()
+            )
         } else {
             format!("{css_err}; {why}")
         }
@@ -8864,8 +8869,11 @@ mod tests {
         assert!(!e.contains("did you mean"), "{e}");
         assert!(e.contains("its parameters are"), "{e}");
         // Host metadata passes.
-        check_args("click", &args(json!({ "sessionId": "s", "selector": "#go", "_meta": {} })))
-            .expect("allowed");
+        check_args(
+            "click",
+            &args(json!({ "sessionId": "s", "selector": "#go", "_meta": {} })),
+        )
+        .expect("allowed");
     }
 
     #[test]
